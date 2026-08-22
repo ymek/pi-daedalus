@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "axes": {
+    "orchestration": [
+      "direct",
+      "delegate",
+      "debug",
+      "team",
+      "swarm",
+      "goal",
+      "ui",
+      "audit"
+    ],
+    "workspace": [
+      "shared",
+      "isolated-worktree",
+      "worktree-per-writer",
+      "auto"
+    ],
+    "approval": [
+      "read-only",
+      "manual",
+      "plan-gated-auto"
+    ],
+    "validation": [
+      "targeted",
+      "standard",
+      "critical"
+    ],
+    "persistence": [
+      "ephemeral",
+      "checkpointed-goal",
+      "validated-memory"
+    ]
+  },
+  "selectionRules": [
+    {
+      "when": "tiny, deterministic, reversible, one file owner",
+      "mode": "direct",
+      "workspace": "shared"
+    },
+    {
+      "when": "one bounded specialty task",
+      "mode": "delegate",
+      "workspace": "auto"
+    },
+    {
+      "when": "failure cause is uncertain",
+      "mode": "debug",
+      "workspace": "shared then isolated-worktree for repair"
+    },
+    {
+      "when": "known staged decomposition with one writer",
+      "mode": "team",
+      "workspace": "auto"
+    },
+    {
+      "when": "uncertain decomposition or 2+ materially independent lanes",
+      "mode": "swarm",
+      "workspace": "worktree-per-writer"
+    },
+    {
+      "when": "multi-cycle or resumable objective",
+      "mode": "goal",
+      "workspace": "auto"
+    },
+    {
+      "when": "visual product/UI workflow",
+      "mode": "ui",
+      "workspace": "isolated-worktree for implementation"
+    },
+    {
+      "when": "review only",
+      "mode": "audit",
+      "workspace": "shared"
+    }
+  ],
+  "hardRules": [
+    "No nested swarm",
+    "No parallel writers in one worktree",
+    "One writer per overlapping path set",
+    "One serial integrator",
+    "Fresh aggregate validation after integration"
+  ]
+}

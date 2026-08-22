@@ -1,0 +1,59 @@
+{
+  "$schema": "../schemas/task-contract.schema.json",
+  "taskId": "replace-me",
+  "goal": "Replace with one measurable outcome.",
+  "requirements": [
+    {
+      "id": "REQ-001",
+      "text": "Replace with a testable requirement.",
+      "priority": "MUST",
+      "source": "user request",
+      "status": "UNKNOWN"
+    }
+  ],
+  "nonGoals": [],
+  "constraints": [],
+  "allowedPaths": [
+    "replace/with/path/**"
+  ],
+  "protectedPaths": [],
+  "acceptanceCriteria": [
+    {
+      "id": "AC-001",
+      "text": "Replace with observable success.",
+      "evidenceType": "test"
+    }
+  ],
+  "validation": [
+    {
+      "id": "VAL-001",
+      "command": "replace-with-repository-command",
+      "scope": "both",
+      "required": true,
+      "timeoutSeconds": 300
+    }
+  ],
+  "documentation": {
+    "required": false,
+    "paths": []
+  },
+  "mode": "team",
+  "workspace": "auto",
+  "approval": "plan-gated-auto",
+  "validationLevel": "standard",
+  "baseline": {
+    "repository": ".",
+    "sha": "replace-with-baseline-sha",
+    "dirtyStateRecorded": false,
+    "branch": "replace-me"
+  },
+  "risk": "medium",
+  "dependencies": [],
+  "decisions": [],
+  "budgets": {
+    "maxAgents": 4,
+    "maxWriterLanes": 3,
+    "maxCycles": 12,
+    "maxMinutes": 180
+  }
+}

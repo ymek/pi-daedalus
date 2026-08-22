@@ -1,0 +1,64 @@
+{
+  "$schema": "../schemas/engineering-policy.schema.json",
+  "version": 1,
+  "profile": "elite-local",
+  "orchestration": {
+    "kernel": "pi-subagents",
+    "defaultMode": "team",
+    "maxParallelAgents": 4,
+    "maxWriterLanes": 3,
+    "nestedDelegation": false,
+    "nestedSwarm": false,
+    "childMissionState": false,
+    "acceptanceRole": "software-qa",
+    "aggregateWatchdogRole": "software-adversary"
+  },
+  "workspace": {
+    "default": "auto",
+    "dirtyRepositoryForcesWorktree": true,
+    "parallelWritersRequireWorktrees": true,
+    "singleIntegrator": "software-worktree-integrator",
+    "cleanupRequiresAggregatePass": true
+  },
+  "approval": {
+    "default": "plan-gated-auto",
+    "planApprovalRequired": true,
+    "alwaysRequireExplicitApproval": [
+      "deploy",
+      "publish",
+      "push",
+      "force-git",
+      "destructive-delete",
+      "production-data-write",
+      "credential-change",
+      "external-message",
+      "purchase",
+      "trade"
+    ]
+  },
+  "validation": {
+    "sourceChangeInvalidatesEvidence": true,
+    "freshReviewerRequired": true,
+    "aggregateDoubleCheckRequired": true,
+    "forbidWeakeningChecks": true,
+    "requireRuntimePathEvidenceWhenApplicable": true
+  },
+  "persistence": {
+    "goalStateOwner": "goal-skill-portable",
+    "durableMemoryOwner": "pi-hermes-memory",
+    "sessionContextOwner": "context-mode",
+    "writeMemoryOnlyAfterValidation": true,
+    "storeSecrets": false
+  },
+  "toolOwnership": {
+    "webResearch": "pi-web-access",
+    "browserRuntime": "pi-chrome",
+    "codeIntelligence": "pi-lens",
+    "commandProtection": "pi-defender",
+    "externalMcp": "pi-mcp-adapter",
+    "userQuestions": "@juicesharp/rpiv-ask-user-question",
+    "uiSpecification": "pi-ui-workflow",
+    "uiImplementation": "pi-frontend-create",
+    "methodSkills": "pi-superpowers"
+  }
+}

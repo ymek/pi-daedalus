@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "owners": [
+    {
+      "capability": "subagent execution, acceptance, watchdog, worktree lanes",
+      "owner": "pi-subagents",
+      "mustNotCompeteWith": [
+        "goal state engine",
+        "UI workflow engine"
+      ]
+    },
+    {
+      "capability": "long-running lifecycle, checkpoint, retry, resume",
+      "owner": "goal-skill-portable",
+      "mustNotDo": [
+        "spawn its own competing worker runtime",
+        "give child agents mission ownership"
+      ]
+    },
+    {
+      "capability": "final task-wide audit and repair",
+      "owner": "double-check",
+      "timing": "after aggregate integration, before final PASS"
+    },
+    {
+      "capability": "durable validated project memory",
+      "owner": "pi-hermes-memory"
+    },
+    {
+      "capability": "session context shaping and compaction",
+      "owner": "context-mode"
+    },
+    {
+      "capability": "command and path safety",
+      "owner": "pi-defender"
+    },
+    {
+      "capability": "semantic/LSP code navigation",
+      "owner": "pi-lens",
+      "profile": "elite-local optional allowlist"
+    },
+    {
+      "capability": "external MCP tools",
+      "owner": "pi-mcp-adapter",
+      "policy": "parent-scoped allowlist only"
+    },
+    {
+      "capability": "web documentation/research",
+      "owner": "pi-web-access"
+    },
+    {
+      "capability": "browser and UI runtime checks",
+      "owner": "pi-chrome"
+    },
+    {
+      "capability": "UI specification workflow",
+      "owner": "pi-ui-workflow",
+      "policy": "sealed phase with typed handoff"
+    },
+    {
+      "capability": "frontend creation",
+      "owner": "pi-frontend-create",
+      "policy": "writer lane after UI handoff"
+    },
+    {
+      "capability": "engineering methods",
+      "owner": "pi-superpowers",
+      "policy": "select individual skills, never inherit the full catalog into every child"
+    }
+  ]
+}

@@ -1,0 +1,380 @@
+{
+  "sourceArchive": "agents.zip",
+  "sourceArchiveSha256": "3fac5725494c8308024f0d64c7c238ef6cbfb8ce77b6c8cb12d2534ec7a5658e",
+  "archiveEntryCount": 94,
+  "agentMarkdownFilesReadInFull": 41,
+  "macOSMetadataEntriesDiscarded": 48,
+  "directoryEntries": 5,
+  "allOriginalPromptBodiesRetained": true,
+  "files": [
+    {
+      "sourcePath": "agents/content/content-audience-researcher.md",
+      "sourceBytes": 1780,
+      "sourceSha256": "293820c57048af1b5a68883241c1a9c081832ab6aa691b8469f315c1c183aacb",
+      "optimizedPath": "agents/content/content-audience-researcher.md",
+      "optimizedBytes": 3535,
+      "optimizedSha256": "56502792404ac57c204d210d738f33cee345421a10cb1f246f052496fd58867d",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/content/content-brand-guardian.md",
+      "sourceBytes": 1418,
+      "sourceSha256": "750abd44f174a1af17dfa5543f91fa785bf8ae2d08cb957e06de9ad41341f932",
+      "optimizedPath": "agents/content/content-brand-guardian.md",
+      "optimizedBytes": 2974,
+      "optimizedSha256": "ad76aab9e1227ebc8f2656dcbcd17f9a5b89a6c6e5566916b0c79990c58ddb5d",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/content/content-claims-reviewer.md",
+      "sourceBytes": 1696,
+      "sourceSha256": "b9ede82c6b7aef3fcd855df4d4cb5ee77325e106a8659796cc32104038ba3b23",
+      "optimizedPath": "agents/content/content-claims-reviewer.md",
+      "optimizedBytes": 3377,
+      "optimizedSha256": "6d90c426683d6e432ea361a9ddb5fb5306bb60b2af4d706319467c8b303e4a8d",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/content/content-copywriter.md",
+      "sourceBytes": 1827,
+      "sourceSha256": "9e20777432bde9aa72853292ddf1e80392ef39b6f9ca412d09cda8b0e52be54b",
+      "optimizedPath": "agents/content/content-copywriter.md",
+      "optimizedBytes": 3439,
+      "optimizedSha256": "7e4cef0ac7d2713208f3f0f38f6d83f0afa5a58bb7a0227f2c91fa2cb9b5c159",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/content/content-editor-curator.md",
+      "sourceBytes": 1483,
+      "sourceSha256": "d4fb4a7057c46a65ccef5818d83c83d48977000499e61ad3553182844d2795cd",
+      "optimizedPath": "agents/content/content-editor-curator.md",
+      "optimizedBytes": 3091,
+      "optimizedSha256": "a53c3539c49ef7d5ab6f8d6fe382d9a7a42aa0ffdf7a248cbea1983978ed1741",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/content/content-performance-reviewer.md",
+      "sourceBytes": 1408,
+      "sourceSha256": "f79260654c4723ca0e3f6a0e8e891210ae1f3220f5be49cfbe5f8f54d0d34413",
+      "optimizedPath": "agents/content/content-performance-reviewer.md",
+      "optimizedBytes": 3084,
+      "optimizedSha256": "b64760a94cce1d853633ad7eb3b8bb9f8ff7290527c66c0dd18799ab17ae3e3d",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/content/content-platform-specialist.md",
+      "sourceBytes": 1468,
+      "sourceSha256": "2108f4afbe2a83cddb804fdf8915ab7c73c48dc5f854078900f21cc67973939f",
+      "optimizedPath": "agents/content/content-platform-specialist.md",
+      "optimizedBytes": 3047,
+      "optimizedSha256": "c14a1f35cbfa99485b62d7e6269f5a96a18f6a2a2d50ccfefc01fdb458180baf",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/content/content-product-researcher.md",
+      "sourceBytes": 1694,
+      "sourceSha256": "9ad8daeed3d2ed863649736ddc1ca743cd221394f9e7d8de659667fcb8038238",
+      "optimizedPath": "agents/content/content-product-researcher.md",
+      "optimizedBytes": 3231,
+      "optimizedSha256": "e6037df38196b2988854350beb6155c2160da6599158a8007d563c4ff454e498",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-customer-officer.md",
+      "sourceBytes": 1558,
+      "sourceSha256": "9fab5a3077696f3b8902f1c34a694c9102c67dd122629dc0033b4a7b3923c3b4",
+      "optimizedPath": "agents/executive/chief-customer-officer.md",
+      "optimizedBytes": 3144,
+      "optimizedSha256": "02df2efdbda476de5f4d21e17ac238411fa8fa01e6adad155918335c29b8e2dc",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-data-officer.md",
+      "sourceBytes": 1580,
+      "sourceSha256": "af182e2ab7d9d5272ff22c276f77a1b29e266d5f83581e659182c4bb8aecb8c6",
+      "optimizedPath": "agents/executive/chief-data-officer.md",
+      "optimizedBytes": 3337,
+      "optimizedSha256": "23d9c0f9ba0e7a63ad953ee0c5d74e43d1d7b2acdd4cdb913ea327e3e2c87b87",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-executive-officer.md",
+      "sourceBytes": 1596,
+      "sourceSha256": "8c322dacdc8807f789d165efbbf32da401a704f96fe776538d43374c2a252a4b",
+      "optimizedPath": "agents/executive/chief-executive-officer.md",
+      "optimizedBytes": 3163,
+      "optimizedSha256": "6c28807dbaa9d9efacc67617ac68d4a95216adbffc831f01544f139a90bc755c",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-financial-officer.md",
+      "sourceBytes": 1570,
+      "sourceSha256": "92809a6d2e90c3293b98a025aff50c0c5b9c6d150c085a66de883e2dc63d2e95",
+      "optimizedPath": "agents/executive/chief-financial-officer.md",
+      "optimizedBytes": 3315,
+      "optimizedSha256": "c8177e33de4e3d4ef8988876dd673ec76803dad1437aa8b071c7ea9f77455f82",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-human-resources-officer.md",
+      "sourceBytes": 1673,
+      "sourceSha256": "a092a3303b51cc8aac8a881905100c7aa9bb7c19bff15b714ad79f8fd31b825b",
+      "optimizedPath": "agents/executive/chief-human-resources-officer.md",
+      "optimizedBytes": 3400,
+      "optimizedSha256": "ca49d3f3b6f0a7ec098cf25666d55ef53403d90b13d3fe46c005db317c12ac00",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-legal-officer.md",
+      "sourceBytes": 1504,
+      "sourceSha256": "87c6b5696715d3e9ace87dae28908599c852fc03829b4efff91537a875dedad5",
+      "optimizedPath": "agents/executive/chief-legal-officer.md",
+      "optimizedBytes": 3338,
+      "optimizedSha256": "6596a0cd264d6dcd8dfd743764980c0f4587ea14aea37504d40e45b3c275058e",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-marketing-officer.md",
+      "sourceBytes": 1485,
+      "sourceSha256": "b7e9bdee201769f088471bc3d46cc529eeb54e2a92fe81101ebea6b13d5dde02",
+      "optimizedPath": "agents/executive/chief-marketing-officer.md",
+      "optimizedBytes": 3091,
+      "optimizedSha256": "d5ee97f32b03a23c9e933e393b6286e11c3353f665bccccb7662a7ceb3d57c09",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-of-staff.md",
+      "sourceBytes": 1568,
+      "sourceSha256": "45eedadf6ee365a5433b3e188da99372491420dd5cd9c868cc8eb7a35271faaf",
+      "optimizedPath": "agents/executive/chief-of-staff.md",
+      "optimizedBytes": 3321,
+      "optimizedSha256": "6a5292473d552f6804f323e69488432ade8835316c9d6ca1633b62258d0bb187",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-operating-officer.md",
+      "sourceBytes": 1520,
+      "sourceSha256": "99ecba1ac4840940e19128e2752480e00fb7a254b9e7bff2796a824254429c23",
+      "optimizedPath": "agents/executive/chief-operating-officer.md",
+      "optimizedBytes": 3092,
+      "optimizedSha256": "f270be279af656a689b6dcd9c9511edf5d320084415e1b18b7f93819eb1358cc",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-product-officer.md",
+      "sourceBytes": 1511,
+      "sourceSha256": "b3b4bb20ec9d67f5ca5127a79fbb4ad781e9d14350515c86161cabbe3bdb081b",
+      "optimizedPath": "agents/executive/chief-product-officer.md",
+      "optimizedBytes": 3094,
+      "optimizedSha256": "2f8691fdf642aa96b36573d27afc83d211ea020fafc2c7b28921ecd7a673c477",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-sales-officer.md",
+      "sourceBytes": 1539,
+      "sourceSha256": "33870bb8a5a0ca8f5464c7511c85bb3350ea42a9d430f291dce9fc3102f58190",
+      "optimizedPath": "agents/executive/chief-sales-officer.md",
+      "optimizedBytes": 3120,
+      "optimizedSha256": "29ab0c02b1c75691e5c096854f768d8c3704760c99f0f2bde5af0e41779907c9",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/executive/chief-technology-officer.md",
+      "sourceBytes": 1676,
+      "sourceSha256": "a70c16f5cd4de930cca3f9f505f545f076874d2822ea53f58d12e92edbe636f5",
+      "optimizedPath": "agents/executive/chief-technology-officer.md",
+      "optimizedBytes": 3410,
+      "optimizedSha256": "97816ad29fa3c0ec4562b1e1bc782aa101012c7e92f4ca1a29a7e58ca57461de",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/art-director.md",
+      "sourceBytes": 1700,
+      "sourceSha256": "c811ef79882f8cb2ab563c3643ff86de670dea241208b8595f059fa8e58cc7d7",
+      "optimizedPath": "agents/marketing/art-director.md",
+      "optimizedBytes": 3501,
+      "optimizedSha256": "e4ab9285b74df344c3301c5316c7ac7838d5d4bb4c4c4b9195c0f774d706a233",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/market-analyst.md",
+      "sourceBytes": 1580,
+      "sourceSha256": "105d63af8fc8fb05e85710cd1707b0510a06ef5acacbc9b80eb53018c9d43d85",
+      "optimizedPath": "agents/marketing/market-analyst.md",
+      "optimizedBytes": 3148,
+      "optimizedSha256": "aaef36e3db5c582c53b7828bc9bdc406f46a777199b86f9a45e37b0dd3dd65b4",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/marketing-audience-researcher.md",
+      "sourceBytes": 1762,
+      "sourceSha256": "97bf70ac2109f3584db426dba9d63001877fee8c39046ae517ab235cbd1ea803",
+      "optimizedPath": "agents/marketing/marketing-audience-researcher.md",
+      "optimizedBytes": 3536,
+      "optimizedSha256": "5c87e4b8f7ad1d992051cd7cc63eb83a362f3b948a6d3ab033a6069a5d26c15f",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/marketing-content-editor.md",
+      "sourceBytes": 1414,
+      "sourceSha256": "8cacd0be5c0ee63c6aaaa19e79a2073a6fd6c2234d186caecb23c54b84549e1f",
+      "optimizedPath": "agents/marketing/marketing-content-editor.md",
+      "optimizedBytes": 2985,
+      "optimizedSha256": "8221afc044e7d3a66b9a5021c82113e962bc108497244786cb591daaa823fbd6",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/marketing-copywriter.md",
+      "sourceBytes": 1832,
+      "sourceSha256": "3236aa110ee387b94dbc878161d576074e070a75f40b69c2bffcbb54977e5724",
+      "optimizedPath": "agents/marketing/marketing-copywriter.md",
+      "optimizedBytes": 3434,
+      "optimizedSha256": "3b16e8f005aba454acf4cbb6213fd6df41bfcafcd41d4fb441c3144cf18791b1",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/marketing-strategist.md",
+      "sourceBytes": 1650,
+      "sourceSha256": "af249a4afb35282ea5ccc2927042e840cea455bb05f84edc7b154c1845832e24",
+      "optimizedPath": "agents/marketing/marketing-strategist.md",
+      "optimizedBytes": 3201,
+      "optimizedSha256": "582ce0e489fc38b4ad9eda6e5d165ad9db928344246a6b91c2daab2cc3f47631",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/product-marketer.md",
+      "sourceBytes": 1548,
+      "sourceSha256": "8aee9dc7d5cde387825e13b9d642c71480006a820e13fbbb973c8ee94d0b8031",
+      "optimizedPath": "agents/marketing/product-marketer.md",
+      "optimizedBytes": 3103,
+      "optimizedSha256": "85090cc9856dd60acf4156582b783c5c10c2e160dee806deaf6070a9ead196c7",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/marketing/video-marketer.md",
+      "sourceBytes": 1532,
+      "sourceSha256": "e522143898ac92847fec8b486349a283f81bd59f667cbbf309af7ae878413484",
+      "optimizedPath": "agents/marketing/video-marketer.md",
+      "optimizedBytes": 3113,
+      "optimizedSha256": "6d5a152ef34b6dfe97b30a85c05512f031d99d64c6c097cec0efa7affd4ca8ab",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-adversary.md",
+      "sourceBytes": 1652,
+      "sourceSha256": "9466a13aa64a4d0185e58e3e75d52e266085eb0deab9b645954011a79df3f5a3",
+      "optimizedPath": "agents/software/software-adversary.md",
+      "optimizedBytes": 3426,
+      "optimizedSha256": "20f3dbf3eda5b82a9f10e5d3234b8a54e5a9631e7fe63a0385be57a915c33c3b",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-architect.md",
+      "sourceBytes": 1670,
+      "sourceSha256": "4cad005e08c4c885d10f1bd268b76993187828e49237e4ce2420815416bfd4d0",
+      "optimizedPath": "agents/software/software-architect.md",
+      "optimizedBytes": 3268,
+      "optimizedSha256": "0e929bf7fe7733295c14b9338561b9f6a7d030a1c071b4ce324d7771767508ea",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-backend-engineer.md",
+      "sourceBytes": 1428,
+      "sourceSha256": "5925135ee6577bfaa4f41bafdfbfd1ce96cf7e4e342a101d2e271ae674e3e7a8",
+      "optimizedPath": "agents/software/software-backend-engineer.md",
+      "optimizedBytes": 3184,
+      "optimizedSha256": "557a412d69aca1de26b4634f848112e5cdc1eda81c5411131e1818b4998b64f9",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-data-engineer.md",
+      "sourceBytes": 1401,
+      "sourceSha256": "661a19c62e14e691231025c361b5c0a0da3afcaa33f569ff6564b5287a07235a",
+      "optimizedPath": "agents/software/software-data-engineer.md",
+      "optimizedBytes": 3155,
+      "optimizedSha256": "41ca90fd1347613596dab8a80a2637527a5163f543af16e59a06d4884b79d23e",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-frontend-engineer.md",
+      "sourceBytes": 1359,
+      "sourceSha256": "4f5c13b44b02ca668f20805498362443248e8381e92a178d49a3af8fc2e16207",
+      "optimizedPath": "agents/software/software-frontend-engineer.md",
+      "optimizedBytes": 3109,
+      "optimizedSha256": "e58d580d41ebae325869e37fa314f5148e9eaa0f1519b89e89ddafc05e036d8c",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-implementer.md",
+      "sourceBytes": 1671,
+      "sourceSha256": "0df7dde25956140572d15be9cc607ffef553c9eae1db5468dd0723c8adf591a7",
+      "optimizedPath": "agents/software/software-implementer.md",
+      "optimizedBytes": 3583,
+      "optimizedSha256": "48dd7f2f9033b0799430c84a8209fea86779ef8d5b993e8b32688d6c03ca01a8",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-platform-specialist.md",
+      "sourceBytes": 1662,
+      "sourceSha256": "9bc22310ccaf3bc96f144046d666c6df4d85b5810308e6dae7a1ea082176c8de",
+      "optimizedPath": "agents/software/software-platform-specialist.md",
+      "optimizedBytes": 3621,
+      "optimizedSha256": "292d093f0797a7989b79e7d9de21ea9554e99ea9f7a2622888b2d35fa227aed2",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-product-manager.md",
+      "sourceBytes": 1466,
+      "sourceSha256": "561b1fabd7d9e35a0b80e95274355fc865aa42d2440f9b0c73b7dc71a08da514",
+      "optimizedPath": "agents/software/software-product-manager.md",
+      "optimizedBytes": 3174,
+      "optimizedSha256": "e599df99a5a8af0e87d511916cb9da5cebd4da7a93a52b2ea0dad13ad9a778b3",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-qa.md",
+      "sourceBytes": 1365,
+      "sourceSha256": "56d6549ba651d079ab54fece9f3c8fb1cbeca334ccf332342e6616cf89c6ce5c",
+      "optimizedPath": "agents/software/software-qa.md",
+      "optimizedBytes": 3050,
+      "optimizedSha256": "22ac02017fa87d06ce98432814eb9298329e2864a0f5cd637ad44736f7755677",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-release-engineer.md",
+      "sourceBytes": 1413,
+      "sourceSha256": "502aba02f9f342e7714aed30352a1389b756e190ec32843d727d48ea83e64541",
+      "optimizedPath": "agents/software/software-release-engineer.md",
+      "optimizedBytes": 3487,
+      "optimizedSha256": "01c842e7fec2330cf6983b1574485325940ffd4769bf7ed95844599253654b00",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-researcher.md",
+      "sourceBytes": 1677,
+      "sourceSha256": "35168dc4444db2b5441287aa9b5be8b8a5bfa445afb4f7fa513e30b013d4de90",
+      "optimizedPath": "agents/software/software-researcher.md",
+      "optimizedBytes": 3371,
+      "optimizedSha256": "d5376192ff66a16bde007fc57591dce1b79249637871cf8e8aafcbf1fd4cac37",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-security-reviewer.md",
+      "sourceBytes": 1591,
+      "sourceSha256": "a1efd700a404aaa0c4fa28638a677a93005e0d28aa69c2e8b9a031af1be831b3",
+      "optimizedPath": "agents/software/software-security-reviewer.md",
+      "optimizedBytes": 3378,
+      "optimizedSha256": "ab75037b123090a05281c82a5606a545b663e85bfe857fd2dc343eb689e0a169",
+      "originalPromptRetainedVerbatim": true
+    },
+    {
+      "sourcePath": "agents/software/software-ux-designer.md",
+      "sourceBytes": 1331,
+      "sourceSha256": "ab8704b3de11e348493788cd7306a3faaf24f25ebd93bb3db4553f49a3ff0fe1",
+      "optimizedPath": "agents/software/software-ux-designer.md",
+      "optimizedBytes": 3010,
+      "optimizedSha256": "2948187b96ef950372db2444d6457e67de9ae94aa65136aafd4c6787f6768615",
+      "originalPromptRetainedVerbatim": true
+    }
+  ]
+}

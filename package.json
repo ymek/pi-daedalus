@@ -1,0 +1,56 @@
+{
+  "name": "pi-engineering-stack-elite",
+  "version": "4.0.0",
+  "private": true,
+  "description": "Runtime-enforced Pi engineering harness with specialist subagents, bounded swarm/worktree modes, persistent completion gates, and adversarial validation.",
+  "license": "UNLICENSED",
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "pi-subagents",
+    "agent-library",
+    "coding-agents"
+  ],
+  "files": [
+    "agents",
+    "skills",
+    "prompts",
+    "examples",
+    "README.md",
+    "CATALOG.md",
+    "catalog.json",
+    "OPTIMIZATION_REPORT.md",
+    "SOURCE_AUDIT.json",
+    "CHANGELOG.md",
+    "VALIDATION_REPORT.md",
+    "SHA256SUMS",
+    "extensions",
+    "docs",
+    "policies",
+    "profiles",
+    "schemas",
+    "scripts",
+    "evals",
+    "templates"
+  ],
+  "pi": {
+    "subagents": {
+      "agents": [
+        "./agents"
+      ]
+    },
+    "skills": [
+      "./skills"
+    ],
+    "prompts": [
+      "./prompts"
+    ],
+    "extensions": [
+      "./extensions/engineering-controller/index.ts"
+    ]
+  },
+  "scripts": {
+    "test:controller": "node scripts/test-controller-static.mjs",
+    "validate:all": "node scripts/validate-package.mjs && node scripts/run-static-evals.mjs && node scripts/test-controller-static.mjs"
+  }
+}

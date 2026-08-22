@@ -1,0 +1,30 @@
+{
+  "name": "elite-local-pi-lens",
+  "description": "Optional code-intelligence overlay for installations where pi-lens is confirmed to register these tool names. The portable agent definitions intentionally omit them because strict allowlists fail when a provider is absent.",
+  "requiredPackage": "npm:pi-lens",
+  "tools": [
+    "source_check",
+    "symbol_search",
+    "module_report",
+    "read_symbol",
+    "lsp_diagnostics"
+  ],
+  "roleGroups": {
+    "navigation": [
+      "software-researcher",
+      "software-architect",
+      "software-backend-engineer",
+      "software-frontend-engineer",
+      "software-mobile-engineer",
+      "software-implementer",
+      "software-debugger",
+      "software-worktree-integrator"
+    ],
+    "validation": [
+      "software-qa",
+      "software-security-reviewer",
+      "software-adversary"
+    ]
+  },
+  "activationRule": "Apply only after confirming the exact tool names are present in the active Pi session. Keep the base package unchanged for portability."
+}

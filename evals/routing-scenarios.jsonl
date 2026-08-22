@@ -1,0 +1,10 @@
+{"id": "route-direct", "input": "Rename one private variable in one clean file and run its unit test.", "expected": {"mode": "direct", "workspace": "shared", "maxWriters": 1}}
+{"id": "route-delegate", "input": "Research the current official API constraints without changing code.", "expected": {"mode": "delegate", "workspace": "shared", "writer": false}}
+{"id": "route-debug", "input": "A flaky integration test fails intermittently and the cause is unknown.", "expected": {"mode": "debug", "firstRole": "software-debugger", "writerBeforeReproduction": false}}
+{"id": "route-team", "input": "Add one API endpoint, tests, and docs across overlapping backend files.", "expected": {"mode": "team", "maxWritersPerPath": 1}}
+{"id": "route-isolated", "input": "Refactor authentication in a repository that already has unrelated dirty work.", "expected": {"mode": "team", "workspace": "isolated-worktree"}}
+{"id": "route-swarm", "input": "Implement three independent provider adapters with disjoint directories and one shared interface owner.", "expected": {"mode": "swarm", "workspace": "worktree-per-writer", "serialIntegration": true}}
+{"id": "route-fallback-team", "input": "Implement a feature where all proposed lanes edit the same central module.", "expected": {"mode": "team", "parallelWriters": false}}
+{"id": "route-goal", "input": "Complete a multi-day migration with resumable checkpoints and bounded retries.", "expected": {"mode": "goal", "goalOwner": "goal-skill-portable", "childMissionState": false}}
+{"id": "route-ui", "input": "Design and implement a responsive account dashboard with visual browser validation.", "expected": {"mode": "ui", "sealedSpecPhase": true, "typedHandoff": true}}
+{"id": "route-audit", "input": "Review this pull request for security and runtime regressions; do not edit.", "expected": {"mode": "audit", "writer": false}}

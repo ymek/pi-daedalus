@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pi Engineering Policy",
+  "type": "object",
+  "required": [
+    "version",
+    "profile",
+    "orchestration",
+    "workspace",
+    "approval",
+    "validation",
+    "persistence",
+    "toolOwnership"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "profile": {
+      "type": "string"
+    },
+    "orchestration": {
+      "type": "object",
+      "required": [
+        "kernel",
+        "defaultMode",
+        "maxParallelAgents",
+        "maxWriterLanes",
+        "nestedSwarm",
+        "childMissionState"
+      ],
+      "properties": {
+        "kernel": {
+          "const": "pi-subagents"
+        },
+        "defaultMode": {
+          "enum": [
+            "direct",
+            "delegate",
+            "debug",
+            "team",
+            "swarm",
+            "goal",
+            "ui",
+            "audit"
+          ]
+        },
+        "maxParallelAgents": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "maxWriterLanes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "nestedDelegation": {
+          "type": "boolean"
+        },
+        "nestedSwarm": {
+          "const": false
+        },
+        "childMissionState": {
+          "const": false
+        },
+        "acceptanceRole": {
+          "type": "string"
+        },
+        "aggregateWatchdogRole": {
+          "type": "string"
+        }
+      }
+    },
+    "workspace": {
+      "type": "object"
+    },
+    "approval": {
+      "type": "object"
+    },
+    "validation": {
+      "type": "object"
+    },
+    "persistence": {
+      "type": "object"
+    },
+    "toolOwnership": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": false
+}

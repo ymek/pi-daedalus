@@ -1,0 +1,5 @@
+npm error Missing script: "validate"
+npm error
+npm error To see a list of scripts, run:
+npm error   npm run
+npm error A complete log of this run can be found in: /home/oai/.npm/_logs/2026-08-22T02_32_02_025Z-debug-0.log
