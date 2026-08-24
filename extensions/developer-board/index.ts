@@ -573,15 +573,28 @@ const plainDashboardPalette: DashboardPalette = {
   error: (value) => value,
 };
 
+function framedTitle(
+  leftEdge: string,
+  rightEdge: string,
+  title: string,
+  width: number,
+): string {
+  if (width <= 2) return fit("──", width);
+  const innerWidth = Math.max(0, width - 2);
+  const label = title ? ` ${fit(title, Math.max(1, innerWidth - 2))} ` : "";
+  const labelWidth = visibleWidth(label);
+  const remaining = Math.max(0, innerWidth - labelWidth);
+  const left = Math.floor(remaining / 2);
+  const right = remaining - left;
+  return `${leftEdge}${"─".repeat(left)}${label}${"─".repeat(right)}${rightEdge}`;
+}
+
 function dashboardBorder(
   title: string,
   width: number,
   palette: DashboardPalette,
 ): string {
-  if (width <= 2) return fit("──", width);
-  const label = title ? ` ${title} ` : "";
-  const line = `╭${label}`.padEnd(width - 1, "─") + "╮";
-  return palette.accent(fit(line, width));
+  return palette.accent(framedTitle("╭", "╮", title, width));
 }
 
 function dashboardSeparator(
@@ -589,10 +602,7 @@ function dashboardSeparator(
   width: number,
   palette: DashboardPalette,
 ): string {
-  if (width <= 2) return fit("──", width);
-  const label = title ? ` ${title} ` : "";
-  const line = `├${label}`.padEnd(width - 1, "─") + "┤";
-  return palette.border(fit(line, width));
+  return palette.border(framedTitle("├", "┤", title, width));
 }
 
 function dashboardBottom(width: number, palette: DashboardPalette): string {
@@ -612,6 +622,20 @@ function dashboardRow(
     Math.max(0, innerWidth - visibleWidth(clipped)),
   );
   return `${palette.border("│")} ${clipped}${padding} ${palette.border("│")}`;
+}
+
+function dashboardCenteredRow(
+  content: string,
+  width: number,
+  palette: DashboardPalette,
+): string {
+  if (width <= 2) return fit(content, width);
+  const innerWidth = Math.max(1, width - 4);
+  const clipped = fit(content, innerWidth);
+  const remaining = Math.max(0, innerWidth - visibleWidth(clipped));
+  const left = Math.floor(remaining / 2);
+  const right = remaining - left;
+  return `${palette.border("│")} ${" ".repeat(left)}${clipped}${" ".repeat(right)} ${palette.border("│")}`;
 }
 
 function progressBar(percent: number, cells = 8): string {
@@ -689,7 +713,7 @@ export function renderDashboardLines(
           : palette.text(value);
     }),
     palette.text(
-      `Tracked queue ${view.queuedMessages?.steering ?? 0} steer · ${view.queuedMessages?.followUp ?? 0} follow-up · ⇧↵ send`,
+      `Tracked queue ${view.queuedMessages?.steering ?? 0} steer · ${view.queuedMessages?.followUp ?? 0} follow-up · ⌃⇧↵ send`,
     ),
     tracker.state === "available"
       ? palette.text(
@@ -728,7 +752,7 @@ export function renderDashboardLines(
             ? palette.success(value)
             : palette.text(value);
     }),
-    palette.muted("── orchestrator ↔ subagent feed ──"),
+    palette.muted("orchestrator ↔ subagent feed"),
     ...activity.map((item) => activityTone(item, palette)),
   ];
   if (activity.length === 0)
@@ -744,11 +768,19 @@ export function renderDashboardLines(
   const bottomBody = bottomRows.slice(0, bottomBodySize);
   while (bottomBody.length < bottomBodySize) bottomBody.push("");
   return [
-    dashboardBorder("MISSION CONTROL · TASKS / BRANCHES", safeWidth, palette),
-    ...topBody.map((row) => dashboardRow(row, safeWidth, palette)),
-    dashboardSeparator("AGENT COMMS · LIVE FEED", safeWidth, palette),
-    ...bottomBody.map((row) => dashboardRow(row, safeWidth, palette)),
-    dashboardRow(
+    dashboardBorder("MISSION CONTROL", safeWidth, palette),
+    ...topBody.map((row, index) =>
+      index === 0
+        ? dashboardCenteredRow(row, safeWidth, palette)
+        : dashboardRow(row, safeWidth, palette),
+    ),
+    dashboardSeparator("AGENT COMMS", safeWidth, palette),
+    ...bottomBody.map((row, index) =>
+      index === 0 || index === agents.length + 1
+        ? dashboardCenteredRow(row, safeWidth, palette)
+        : dashboardRow(row, safeWidth, palette),
+    ),
+    dashboardCenteredRow(
       palette.muted("event-driven · r refresh · esc unfocus"),
       safeWidth,
       palette,

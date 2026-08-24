@@ -345,8 +345,8 @@ test("bootstrap dry-run leaves PI_CODING_AGENT_DIR untouched and apply preserves
       ),
       {
         "app.model.select": "f2",
-        "tui.input.submit": ["enter", "shift+enter"],
-        "tui.input.newLine": "ctrl+j",
+        "tui.input.submit": ["enter", "ctrl+shift+enter"],
+        "tui.input.newLine": ["shift+enter", "ctrl+j"],
       },
     );
     const managedRoot = join(

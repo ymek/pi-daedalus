@@ -71,7 +71,7 @@ The candidate targets the global repetition, unnecessary-agent, provider-failure
 - Developer Board startup rejection and exact-overlay-handle cleanup paths are covered and stress-stable.
 - Wide TUI sessions mount exactly one passive full-height right dashboard. Mission Control tracks task proof, branches/worktrees, durable queue depth, and ownership; Agent Comms tracks labeled lifecycle percentages, supervisor communication, handoffs, failures, and bounded notifications.
 - Theme-native colors, progress rails, and the pulse frame advance only on real state events—without timers, polling, or model wakeups.
-- Enter and Shift+Enter both submit input; Ctrl+J remains multiline newline. Bootstrap and doctor reconcile the exact portable keybindings.
+- Enter and Ctrl+Shift+Enter submit input; Shift+Enter and Ctrl+J remain multiline newline. Bootstrap and doctor reconcile the exact portable keybindings.
 
 ## Live profile reconciliation
 

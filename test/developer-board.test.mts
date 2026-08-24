@@ -350,6 +350,7 @@ test("dashboard renders mission control and agent communications as bounded halv
     frame: 2,
   });
   const lines = renderDashboardLines(dashboard, 48, 13, 3);
+  assert.match(stripAnsi(lines[0] ?? ""), /^╭─+ MISSION CONTROL ─+╮$/);
   assert.ok(
     lines.findIndex((line) => line.includes("MISSION CONTROL")) <
       lines.findIndex((line) => line.includes("AGENT COMMS")),

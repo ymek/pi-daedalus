@@ -7,7 +7,7 @@
 - Added a validated `defaultWorkspace` fallback so engineering commands launched outside Git use the intended worktree instead of blocking on unrelated nested repositories.
 - Made the final quality loop actually expand the `double-check` skill, reject bypass attempts, roll confirmed repairs back through current task proof, aggregate validation, and independent review, and stop after three clean review rounds instead of thrashing.
 - Rebuilt the automatic full-height right dashboard as a single 26%-wide passive Mission Control + Agent Comms projection. The top tracks tasks, proof, branch/worktrees, queue depth, and ownership; the bottom tracks honest subagent lifecycle percentages, supervisor communication, handoffs, failures, and notifications with theme colors and event-stepped animation—without polling or model wakeups.
-- Reconciled portable keybindings so both Enter and Shift+Enter submit queued input while Ctrl+J remains the multiline newline binding.
+- Reconciled portable keybindings so Enter and Ctrl+Shift+Enter submit queued input while Shift+Enter and Ctrl+J remain multiline newline bindings.
 - Added logical-gap, invariant, integration, scope, SOLID, DRY, and KISS checks to the risk-scaled final audit while keeping unrequested product expansion out of scope.
 - Reduced the default runtime to 11 extension entries and five nested Pi packages; removed context-mode, adaptive-thinking, Pi Black, Chrome, Defender, pi-free, Superpowers, UI workflow, Ralph, and overlapping utility engines from global loading.
 - Made subagents foreground by default with two-way concurrency, hard session/run/async caps, empty child extension inheritance, event-only progress, one completion batch, and disabled missions/scheduled runs.
