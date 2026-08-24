@@ -1,0 +1,23 @@
+# Dependencies and build caches
+node_modules/
+coverage/
+dist/
+build/
+*.tsbuildinfo
+
+# Pi runtime/session state
+.pi/
+.pi-sessions/
+.worktrees/
+
+# Scratch reports and packed archives
+*.tgz
+*.tmp
+*.log
+context.md
+research.md
+
+# OS/editor metadata
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pi Defect Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "taskId",
+    "reviewRole",
+    "aggregateDiffSha256",
+    "defects"
+  ],
+  "properties": {
+    "taskId": {
+      "type": "string"
+    },
+    "reviewRole": {
+      "type": "string"
+    },
+    "aggregateDiffSha256": {
+      "type": "string"
+    },
+    "defects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "severity",
+          "requirement",
+          "evidence",
+          "repairBoundary"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "requirement": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "repairBoundary": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "status": {
+            "enum": [
+              "open",
+              "fixed",
+              "blocked",
+              "rejected"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

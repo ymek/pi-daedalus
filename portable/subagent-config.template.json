@@ -1,0 +1,33 @@
+{
+  "toolDescriptionMode": "compact",
+  "inlineToolDisplay": "summary",
+  "asyncByDefault": false,
+  "forceTopLevelAsync": false,
+  "fleetView": true,
+  "asyncWidget": false,
+  "resultScanLogging": "off",
+  "maxSubagentSpawnsPerSession": 12,
+  "maxSubagentSpawnsPerRun": 6,
+  "maxActiveAsyncRunsPerSession": 2,
+  "parallel": {
+    "maxTasks": 3,
+    "concurrency": 2
+  },
+  "scheduledRuns": {
+    "enabled": false,
+    "maxPending": 5
+  },
+  "missions": {
+    "enabled": false,
+    "globalIndex": false,
+    "retainTerminal": 20
+  },
+  "completionBatch": {
+    "enabled": true,
+    "debounceMs": 250,
+    "maxWaitMs": 1000,
+    "stragglerDebounceMs": 100,
+    "stragglerMaxWaitMs": 400,
+    "stragglerWindowMs": 2000
+  }
+}

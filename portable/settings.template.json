@@ -1,0 +1,444 @@
+{
+  "theme": "dark",
+  "defaultProvider": "openai-codex",
+  "defaultModel": "gpt-5.6-terra",
+  "defaultThinkingLevel": "medium",
+  "enableSkillCommands": false,
+  "subagents": {
+    "defaultProvider": "openai-codex",
+    "defaultModel": "openai-codex/gpt-5.6-terra",
+    "defaultThinking": "medium",
+    "maxThinking": "high",
+    "agentOverrides": {
+      "oracle": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-executive-officer": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-data-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-financial-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-legal-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-operating-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-product-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-technology-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-adversary": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-architect": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-security-reviewer": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-worktree-integrator": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "reviewer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "worker": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "market-analyst": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "marketing-audience-researcher": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "marketing-strategist": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "product-marketer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "content-audience-researcher": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "content-claims-reviewer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "content-product-researcher": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-backend-engineer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-data-engineer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-debugger": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-frontend-engineer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-implementer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-platform-specialist": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-product-manager": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-qa": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-release-engineer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-researcher": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "software-ux-designer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "researcher": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "delegate": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "chief-customer-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-human-resources-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-marketing-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-of-staff": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "chief-sales-officer": {
+        "model": "openai-codex/gpt-5.6-terra",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-sol",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "art-director": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "content-brand-guardian": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "content-copywriter": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "content-editor-curator": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "content-performance-reviewer": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "content-platform-specialist": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "marketing-content-editor": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "marketing-copywriter": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "video-marketer": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "medium",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "scout": {
+        "model": "openai-codex/gpt-5.6-luna",
+        "thinking": "low",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-sol"
+        ]
+      },
+      "prompt-engineering-expert": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      },
+      "domain-genius": {
+        "model": "openai-codex/gpt-5.6-sol",
+        "thinking": "high",
+        "fallbackModels": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-5.6-luna"
+        ]
+      }
+    },
+    "modelScope": {
+      "enforce": true,
+      "strict": true,
+      "allow": [
+        "openai-codex/gpt-5.6-luna",
+        "openai-codex/gpt-5.6-sol",
+        "openai-codex/gpt-5.6-terra"
+      ]
+    },
+    "defaultExtensions": [],
+    "projectRootResolution": "git-root"
+  },
+  "transport": "sse",
+  "retry": {
+    "enabled": true,
+    "maxRetries": 2,
+    "baseDelayMs": 1500,
+    "provider": {
+      "maxRetries": 0,
+      "maxRetryDelayMs": 30000
+    }
+  }
+}

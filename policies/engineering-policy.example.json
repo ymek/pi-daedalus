@@ -1,0 +1,77 @@
+{
+  "$schema": "../schemas/engineering-policy.schema.json",
+  "version": 2,
+  "profile": "elite-local",
+  "orchestration": {
+    "kernel": "pi-subagents",
+    "defaultMode": "team",
+    "maxParallelAgents": 2,
+    "maxWriterLanes": 2,
+    "nestedDelegation": false,
+    "nestedSwarm": false,
+    "defaultEnclosingMission": false,
+    "nestedChildMissions": false,
+    "acceptanceRole": "software-qa",
+    "aggregateWatchdogRole": "software-adversary"
+  },
+  "workspace": {
+    "default": "shared",
+    "dirtyRepositoryForcesWorktree": false,
+    "allowedWorktreeReasons": [
+      "parallel-writers",
+      "risk-isolation",
+      "explicit-user-request"
+    ],
+    "laneBoardRequired": true,
+    "parallelWritersRequireWorktrees": true,
+    "dirtyParallelFallback": "serial-shared-writer",
+    "teamBoard": "subagents-fleet",
+    "messaging": "native-supervisor",
+    "singleIntegrator": "software-worktree-integrator",
+    "cleanupRequiresAggregatePass": true,
+    "preserveDirtyWorktrees": true,
+    "managedCleanupRuntime": "pi-subagents",
+    "cleanupAuthority": "parent"
+  },
+  "approval": {
+    "default": "plan-gated-auto",
+    "planApprovalRequired": true,
+    "alwaysRequireExplicitApproval": [
+      "deploy",
+      "publish",
+      "push",
+      "force-git",
+      "destructive-delete",
+      "production-data-write",
+      "credential-change",
+      "external-message",
+      "purchase",
+      "trade"
+    ]
+  },
+  "validation": {
+    "sourceChangeInvalidatesEvidence": true,
+    "freshReviewerRequired": true,
+    "aggregateDoubleCheckRequired": true,
+    "forbidWeakeningChecks": true,
+    "requireRuntimePathEvidenceWhenApplicable": true
+  },
+  "persistence": {
+    "goalStateOwner": "pi-engineering-stack-elite/goal",
+    "durableMemoryOwner": "pi-hermes-memory",
+    "sessionContextOwner": "pi-core",
+    "writeMemoryOnlyAfterValidation": true,
+    "storeSecrets": false
+  },
+  "toolOwnership": {
+    "webResearch": "pi-web-access",
+    "browserRuntime": "explicit-project-opt-in",
+    "codeIntelligence": "pi-lens-lazy",
+    "commandProtection": "goal-controller-hooks-and-git-safety",
+    "externalMcp": "explicit-project-opt-in",
+    "userQuestions": "@juicesharp/rpiv-ask-user-question",
+    "uiSpecification": "explicit-project-opt-in",
+    "uiImplementation": "scoped-writer-agent",
+    "methodSkills": "pi-developer-packages-curated"
+  }
+}

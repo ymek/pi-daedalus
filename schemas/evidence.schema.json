@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pi Validation Evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "taskId",
+    "baselineSha",
+    "aggregateDiffSha256",
+    "generatedAt",
+    "checks",
+    "reviewers",
+    "finalState"
+  ],
+  "properties": {
+    "taskId": {
+      "type": "string"
+    },
+    "baselineSha": {
+      "type": "string"
+    },
+    "aggregateDiffSha256": {
+      "type": "string"
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "command",
+          "exitCode",
+          "freshForDiff"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exitCode": {
+            "type": "integer"
+          },
+          "freshForDiff": {
+            "type": "boolean"
+          },
+          "artifact": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "reviewers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "role",
+          "context",
+          "result"
+        ],
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "context": {
+            "enum": [
+              "fresh",
+              "fork"
+            ]
+          },
+          "result": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "BLOCKED"
+            ]
+          },
+          "defectManifest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "finalState": {
+      "enum": [
+        "PASS",
+        "PARTIAL",
+        "BLOCKED",
+        "FAIL"
+      ]
+    },
+    "remainingRisk": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

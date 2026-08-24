@@ -1,0 +1,73 @@
+{
+  "version": 2,
+  "profile": "lean-default",
+  "owners": [
+    {
+      "capability": "subagent execution, acceptance, watchdog, worktree lanes, and native run receipts",
+      "owner": "pi-subagents",
+      "policy": "foreground by default; bounded explicit async only; missions and scheduled runs disabled",
+      "mustNotCompeteWith": [
+        "goal state engine",
+        "Developer Board projection"
+      ]
+    },
+    {
+      "capability": "long-running goal lifecycle, checkpoint, retry, resume, and repository goal ownership",
+      "owner": "pi-developer-packages/goal",
+      "mustNotDo": [
+        "spawn its own worker runtime",
+        "give child agents lifecycle ownership",
+        "run beside another repository goal owner"
+      ]
+    },
+    {
+      "capability": "session-scoped non-goal engineering gates",
+      "owner": "pi-developer-packages/engineering-controller",
+      "policy": "explicit command only; rejected while any repository goal owner is active"
+    },
+    {
+      "capability": "goal and native-lane projection",
+      "owner": "pi-developer-packages/conductor",
+      "policy": "reducer only; successful completion does not create another wakeup"
+    },
+    {
+      "capability": "final task-wide audit and repair",
+      "owner": "double-check",
+      "timing": "after required validation/review gates, before final PASS"
+    },
+    {
+      "capability": "durable validated project memory",
+      "owner": "pi-hermes-memory",
+      "policy": "parent-only policy prompt; review, flush, correction, consolidation, failure injection, and standing instructions are opt-in"
+    },
+    {
+      "capability": "active-loop command and source-path safety",
+      "owner": "pi-developer-packages/goal-and-controller-hooks"
+    },
+    {
+      "capability": "protected origin/main Git command safety",
+      "owner": "pi-developer-packages/git-safety",
+      "policy": "token-aware protection for destructive origin/main and cleanup operations without treating search text as a Git invocation"
+    },
+    {
+      "capability": "semantic/LSP code navigation",
+      "owner": "pi-lens",
+      "policy": "loaded lazily; probes, formatting, tests, autofix, and LSP mutation are disabled by default"
+    },
+    {
+      "capability": "web documentation and research",
+      "owner": "pi-web-access",
+      "policy": "parent runtime only; agents receive no ambient web tools"
+    },
+    {
+      "capability": "browser and UI runtime checks",
+      "owner": "explicit opt-in project package",
+      "policy": "not loaded by the global lean profile"
+    },
+    {
+      "capability": "worktree lifecycle and lane handoffs",
+      "owner": "pi-subagents",
+      "policy": "clean managed worktrees use captured handoffs; package audit never force-removes dirty, active, divergent, unmerged, unauthorized, or owner-unknown work"
+    }
+  ]
+}

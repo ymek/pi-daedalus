@@ -1,0 +1,136 @@
+{
+  "name": "pi-developer-packages",
+  "version": "4.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Pi Developer Packages: runtime-enforced engineering, durable multitask coordination, responsive terminal UX, specialist subagents, and adversarial validation.",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TradeWithCash2025/Pi-Agent-setup.git"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-coding-agent",
+    "pi-subagents",
+    "agent-library",
+    "coding-agents"
+  ],
+  "files": [
+    "agents",
+    "skills",
+    "prompts",
+    "examples",
+    "README.md",
+    "CATALOG.md",
+    "catalog.json",
+    "OPTIMIZATION_REPORT.md",
+    "SOURCE_AUDIT.json",
+    "CHANGELOG.md",
+    "VALIDATION_REPORT.md",
+    "SHA256SUMS",
+    "extensions",
+    "packages",
+    ".githooks",
+    "portable",
+    "docs",
+    "policies",
+    "profiles",
+    "schemas",
+    "scripts",
+    "test",
+    "evals",
+    "templates",
+    ".npmrc",
+    "PRIVACY.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "pi": {
+    "subagents": {
+      "agents": [
+        "./agents"
+      ]
+    },
+    "skills": [
+      "./skills",
+      "./node_modules/pi-subagents/skills"
+    ],
+    "prompts": [
+      "./prompts"
+    ],
+    "extensions": [
+      "./extensions/git-safety/index.ts",
+      "./extensions/goal/index.ts",
+      "./extensions/engineering-controller/index.ts",
+      "./extensions/conductor/index.ts",
+      "./extensions/developer-board/index.ts",
+      "./extensions/subagent-model-randomizer/index.ts",
+      "./node_modules/pi-web-access/index.ts",
+      "./node_modules/pi-subagents/index.ts",
+      "./node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
+      "./node_modules/pi-lens/dist/index.js",
+      "./node_modules/pi-hermes-memory/src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "npm run test:unit && npm run validate:all",
+    "test:unit": "node scripts/run-unit-tests.mjs",
+    "test:controller": "node scripts/test-controller-static.mjs",
+    "test:runtime": "node scripts/test-runtime-discovery.mjs",
+    "test:portable-runtime": "node scripts/test-portable-runtime.mjs",
+    "generate:catalog": "node scripts/generate-catalog.mjs",
+    "check:catalog": "node scripts/generate-catalog.mjs --check",
+    "generate:checksums": "node scripts/generate-checksums.mjs",
+    "check:checksums": "node scripts/generate-checksums.mjs --check",
+    "generate:inventory": "node scripts/generate-inventory.mjs",
+    "check:inventory": "node scripts/generate-inventory.mjs --check",
+    "audit:history": "node scripts/audit-history.mjs",
+    "validate:release": "node scripts/verify-release-topology.mjs",
+    "validate:all": "node scripts/validate-package.mjs && node scripts/generate-catalog.mjs --check && node scripts/generate-inventory.mjs --check && node scripts/validate-policy.mjs && node scripts/run-static-evals.mjs && node scripts/test-controller-static.mjs && node scripts/test-runtime-discovery.mjs && node scripts/test-portable-runtime.mjs && node scripts/generate-checksums.mjs --check",
+    "test:clean-install": "node scripts/test-clean-install.mjs"
+  },
+  "dependencies": {
+    "@juicesharp/rpiv-ask-user-question": "2.7.0",
+    "acorn": "8.15.0",
+    "acorn-walk": "8.3.5",
+    "pi-hermes-memory": "file:packages/pi-hermes-memory",
+    "pi-lens": "4.1.1",
+    "pi-subagents": "0.55.0",
+    "pi-web-access": "0.24.2"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^0.84.3",
+    "@earendil-works/pi-coding-agent": "0.84.2",
+    "@earendil-works/pi-tui": "^0.84.3",
+    "@types/node": "22.19.19",
+    "typescript": "^5.9.3"
+  },
+  "bundledDependencies": [
+    "@juicesharp/rpiv-ask-user-question",
+    "pi-hermes-memory",
+    "pi-lens",
+    "pi-subagents",
+    "pi-web-access"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
+  "bundleDependencies": [
+    "@juicesharp/rpiv-ask-user-question",
+    "pi-hermes-memory",
+    "pi-lens",
+    "pi-subagents",
+    "pi-web-access"
+  ]
+}

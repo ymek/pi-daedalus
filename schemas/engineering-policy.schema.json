@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pi Engineering Policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "profile",
+    "orchestration",
+    "workspace",
+    "approval",
+    "validation",
+    "persistence",
+    "toolOwnership"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 2
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "orchestration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kernel",
+        "defaultMode",
+        "maxParallelAgents",
+        "maxWriterLanes",
+        "nestedDelegation",
+        "nestedSwarm",
+        "defaultEnclosingMission",
+        "nestedChildMissions",
+        "acceptanceRole",
+        "aggregateWatchdogRole"
+      ],
+      "properties": {
+        "kernel": {
+          "const": "pi-subagents"
+        },
+        "defaultMode": {
+          "enum": [
+            "direct",
+            "delegate",
+            "debug",
+            "team",
+            "swarm",
+            "goal",
+            "ui",
+            "audit"
+          ]
+        },
+        "maxParallelAgents": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "maxWriterLanes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "nestedDelegation": {
+          "const": false
+        },
+        "nestedSwarm": {
+          "const": false
+        },
+        "defaultEnclosingMission": {
+          "const": true
+        },
+        "nestedChildMissions": {
+          "const": false
+        },
+        "acceptanceRole": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aggregateWatchdogRole": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "default",
+        "dirtyRepositoryForcesWorktree",
+        "allowedWorktreeReasons",
+        "laneBoardRequired",
+        "parallelWritersRequireWorktrees",
+        "dirtyParallelFallback",
+        "teamBoard",
+        "messaging",
+        "singleIntegrator",
+        "cleanupRequiresAggregatePass",
+        "preserveDirtyWorktrees",
+        "managedCleanupRuntime",
+        "cleanupAuthority"
+      ],
+      "properties": {
+        "default": {
+          "const": "shared"
+        },
+        "dirtyRepositoryForcesWorktree": {
+          "const": false
+        },
+        "allowedWorktreeReasons": {
+          "type": "array",
+          "minItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "parallel-writers",
+              "risk-isolation",
+              "explicit-user-request"
+            ]
+          }
+        },
+        "laneBoardRequired": {
+          "const": true
+        },
+        "parallelWritersRequireWorktrees": {
+          "const": true
+        },
+        "dirtyParallelFallback": {
+          "const": "serial-shared-writer"
+        },
+        "teamBoard": {
+          "const": "subagents-fleet"
+        },
+        "messaging": {
+          "const": "native-supervisor"
+        },
+        "singleIntegrator": {
+          "const": "software-worktree-integrator"
+        },
+        "cleanupRequiresAggregatePass": {
+          "const": true
+        },
+        "preserveDirtyWorktrees": {
+          "const": true
+        },
+        "managedCleanupRuntime": {
+          "const": "pi-subagents"
+        },
+        "cleanupAuthority": {
+          "const": "parent"
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "default",
+        "planApprovalRequired",
+        "alwaysRequireExplicitApproval"
+      ],
+      "properties": {
+        "default": {
+          "enum": [
+            "read-only",
+            "plan-gated-auto"
+          ]
+        },
+        "planApprovalRequired": {
+          "type": "boolean"
+        },
+        "alwaysRequireExplicitApproval": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "validation": {
+      "type": "object"
+    },
+    "persistence": {
+      "type": "object"
+    },
+    "toolOwnership": {
+      "type": "object"
+    }
+  }
+}

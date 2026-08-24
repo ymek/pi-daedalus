@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradewithcash2025.github.io/pi-agent-setup/schemas/package-inventory.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "profile", "package", "lockSha256", "piCoreBundled", "authenticationBundled", "directPackageCount", "packageCount", "packages"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "profile": { "enum": ["personal", "work-safe"] },
+    "package": { "type": "string" },
+    "lockSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "piCoreBundled": { "const": false },
+    "authenticationBundled": { "const": false },
+    "directPackageCount": { "type": "integer", "minimum": 1 },
+    "packageCount": { "type": "integer", "minimum": 1 },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "version", "installPath", "direct", "source", "resolved", "integrity", "license", "networkClass", "nativeRisk", "lifecycleScripts", "resources"],
+        "properties": {
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "installPath": { "type": "string" },
+          "direct": { "type": "boolean" },
+          "source": { "type": "string" },
+          "resolved": { "type": ["string", "null"] },
+          "integrity": { "type": ["string", "null"] },
+          "license": { "type": "string" },
+          "networkClass": { "type": "string" },
+          "nativeRisk": { "type": "boolean" },
+          "lifecycleScripts": { "type": "object" },
+          "resources": { "type": "object" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.pi/schemas/task-manager.schema.json",
+  "title": "Pi Developer Task Manager Ledger",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "revision", "sessionKey", "items"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "revision": { "type": "integer", "minimum": 0 },
+    "sessionKey": { "type": "string", "minLength": 1 },
+    "items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/item" }
+    }
+  },
+  "$defs": {
+    "mode": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Known enqueue modes are prompt, steer, follow-up, task, idea, and control. Unknown persisted modes remain read-only for forward-compatible display."
+    },
+    "status": {
+      "enum": [
+        "queued",
+        "dispatching",
+        "attempted",
+        "delivery-uncertain",
+        "promoted",
+        "acknowledged",
+        "handled",
+        "cancelled",
+        "blocked"
+      ]
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "summary"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "target": { "type": "string", "maxLength": 256 },
+        "allowedPaths": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "maxLength": 256 }
+        },
+        "acceptance": {
+          "type": "array",
+          "maxItems": 10,
+          "items": { "type": "string", "maxLength": 512 }
+        },
+        "provenance": { "type": "string", "maxLength": 256 },
+        "confirmed": { "type": "boolean" },
+        "redacted": { "type": "boolean" }
+      }
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "requestId",
+        "mode",
+        "label",
+        "payload",
+        "payloadDigest",
+        "dependsOn",
+        "status",
+        "attempts",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "mode": { "$ref": "#/$defs/mode" },
+        "label": { "type": "string", "minLength": 1 },
+        "payload": { "$ref": "#/$defs/payload" },
+        "payloadDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "dependsOn": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "status": { "$ref": "#/$defs/status" },
+        "attempts": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastAttemptAt": { "type": "string", "format": "date-time" },
+        "attemptedAt": { "type": "string", "format": "date-time" },
+        "lastReason": { "type": "string", "maxLength": 512 }
+      }
+    }
+  }
+}

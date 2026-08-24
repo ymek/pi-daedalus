@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+git diff --cached --check
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact
+else
+  echo "pre-commit: gitleaks is required for staged secret scanning" >&2
+  exit 1
+fi
+if git diff --cached --name-only | grep -E '(^|/)(auth\.json|.*\.pem|.*\.key|node_modules)(/|$)' >/dev/null; then
+  echo "pre-commit: refusing credential or installed-package paths" >&2
+  exit 1
+fi
+npm run check:catalog
+npm run check:inventory
+npm run check:checksums

@@ -1,0 +1,89 @@
+{
+  "name": "elite-portable-model-routing",
+  "owner": "subagent-model-randomizer",
+  "description": "Portable routing policy used by the package extension. It chooses only models present in the active Pi registry and never overrides an explicit per-run model.",
+  "maximumAutomaticThinking": "high",
+  "pools": {
+    "parentAuto": {
+      "thinking": "medium",
+      "selection": "shuffled-bag",
+      "models": [
+        "openai-codex/gpt-5.6-terra",
+        "openai-codex/gpt-5.6-sol"
+      ],
+      "excludes": [
+        "kimi-coding",
+        "kilo",
+        "cline",
+        "ox-alpha"
+      ]
+    },
+    "smartFrontier": {
+      "thinking": "high",
+      "models": [
+        "openai-codex/gpt-5.6-sol",
+        "openai-codex/gpt-5.6-terra"
+      ],
+      "excludes": [
+        "kimi-coding",
+        "kilo",
+        "cline",
+        "ox-alpha"
+      ]
+    },
+    "specialistHigh": {
+      "thinking": "high",
+      "models": [
+        "openai-codex/gpt-5.6-terra",
+        "openai-codex/gpt-5.6-sol",
+        "openai-codex/gpt-5.6-luna"
+      ]
+    },
+    "standard": {
+      "thinking": "medium",
+      "models": [
+        "openai-codex/gpt-5.6-terra",
+        "openai-codex/gpt-5.6-sol",
+        "openai-codex/gpt-5.6-luna"
+      ]
+    },
+    "light": {
+      "thinking": "medium",
+      "models": [
+        "openai-codex/gpt-5.6-luna",
+        "openai-codex/gpt-5.6-terra"
+      ]
+    },
+    "scout": {
+      "thinking": "low",
+      "models": [
+        "openai-codex/gpt-5.6-luna",
+        "openai-codex/gpt-5.6-terra"
+      ]
+    }
+  },
+  "contextPolicy": {
+    "fresh": "research, architecture, QA, security, adversarial review, prompt experts",
+    "fork": "writers and integrators that need the approved parent contract",
+    "profile": "use only when the selected agent declares a defaultContext",
+    "routingRule": "model selection never rewrites context; Pi owns model-specific context-window enforcement and compaction"
+  },
+  "localSettingsRecommendation": {
+    "subagents": {
+      "maxThinking": "high",
+      "defaultProvider": "openai-codex",
+      "defaultModel": "openai-codex/gpt-5.6-terra",
+      "defaultThinking": "medium"
+    }
+  },
+  "boundaries": [
+    "Explicit per-run model and thinking values always win.",
+    "Parent auto mode is opt-in with /model-auto, is off by default, and never creates a synthetic provider.",
+    "Automatic routing uses authenticated, available OpenAI Codex models only and disables itself when the pool is exhausted.",
+    "Role-routed children use bounded per-agent fallbackModels; no ambient provider or proxy fallback is configured.",
+    "Every launch receives one event-only native attention channel unless the caller supplied explicit control settings.",
+    "Static workflow children are routed independently; dynamic agent expressions keep their configured agent defaults.",
+    "Fresh, fork, and profile context are owned by the agent or explicit launch and are never rewritten by model routing.",
+    "This file is documentation and validation data; it does not copy authentication, installed-package lists, or machine-specific settings."
+  ]
+}

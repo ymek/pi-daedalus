@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pi Writer Lane Contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "taskId",
+    "laneId",
+    "role",
+    "goal",
+    "ownedPaths",
+    "forbiddenPaths",
+    "dependencies",
+    "acceptanceCriteria",
+    "validation",
+    "baselineSha"
+  ],
+  "properties": {
+    "taskId": {
+      "type": "string"
+    },
+    "laneId": {
+      "type": "string"
+    },
+    "role": {
+      "type": "string"
+    },
+    "goal": {
+      "type": "string"
+    },
+    "ownedPaths": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "forbiddenPaths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "acceptanceCriteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "validation": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "baselineSha": {
+      "type": "string",
+      "minLength": 7
+    },
+    "worktreePath": {
+      "type": "string"
+    },
+    "branch": {
+      "type": "string"
+    },
+    "sharedContractOwner": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

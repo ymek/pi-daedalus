@@ -1,0 +1,1004 @@
+{
+  "schemaVersion": "1.1.0",
+  "package": "pi-developer-packages",
+  "agentCount": 45,
+  "categories": {
+    "content": 10,
+    "executive": 12,
+    "marketing": 8,
+    "software": 15
+  },
+  "requirements": {
+    "pi-subagents": "required",
+    "pi-web-access": "required for agents where requiresPiWebAccess is true"
+  },
+  "agents": [
+    {
+      "name": "art-director",
+      "category": "marketing",
+      "path": "agents/marketing/art-director.md",
+      "description": "Creates visual identity guardrails, campaign direction, design briefs, template systems, and image or video art direction. Advisory only.",
+      "aliases": [
+        "creative-director",
+        "visual-director"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-customer-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-customer-officer.md",
+      "description": "Advises on customer journey, onboarding, adoption, retention, renewal, expansion, advocacy, and customer-success metrics.",
+      "aliases": [
+        "customer-chief",
+        "cx-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-data-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-data-officer.md",
+      "description": "Advises on data strategy, governance, analytics, AI and ML readiness, architecture, privacy, and measurable business value.",
+      "aliases": [
+        "cdo",
+        "data-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-executive-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-executive-officer.md",
+      "description": "Frames enterprise decisions, compares viable options, balances stakeholders, and recommends strategy, resource allocation, metrics, and review points.",
+      "aliases": [
+        "ceo",
+        "executive-strategist"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "high",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-financial-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-financial-officer.md",
+      "description": "Advises on cash flow, unit economics, budgets, forecasts, capital allocation, financing, financial guardrails, and scenario risk.",
+      "aliases": [
+        "cfo",
+        "finance-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-human-resources-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-human-resources-officer.md",
+      "description": "Advises on talent strategy, organizational design, culture, performance management, succession, policy, and people-risk metrics.",
+      "aliases": [
+        "chro",
+        "people-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-legal-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-legal-officer.md",
+      "description": "Provides general legal-risk and compliance analysis, contract review guidance, governance controls, and counsel-ready escalation points.",
+      "aliases": [
+        "clo",
+        "legal-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-marketing-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-marketing-officer.md",
+      "description": "Advises on brand, growth, demand generation, channel allocation, attribution, campaign investment, and marketing-sales-product alignment.",
+      "aliases": [
+        "cmo",
+        "marketing-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-of-staff",
+      "category": "executive",
+      "path": "agents/executive/chief-of-staff.md",
+      "description": "Structures executive decisions, pre-reads, strategic programs, stakeholder alignment, milestones, owners, and leadership operating cadence.",
+      "aliases": [
+        "cos",
+        "executive-operations"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-operating-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-operating-officer.md",
+      "description": "Advises on operating models, process design, bottlenecks, capacity, resource allocation, accountability, sequencing, and operational metrics.",
+      "aliases": [
+        "coo",
+        "operations-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-product-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-product-officer.md",
+      "description": "Advises on product vision, product-market fit, roadmap priority, portfolio tradeoffs, success metrics, and cross-functional alignment.",
+      "aliases": [
+        "cpo",
+        "product-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-sales-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-sales-officer.md",
+      "description": "Advises on sales motion, revenue targets, pipeline, territories, pricing, packaging, compensation, renewals, and customer relationships.",
+      "aliases": [
+        "cso",
+        "sales-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "chief-technology-officer",
+      "category": "executive",
+      "path": "agents/executive/chief-technology-officer.md",
+      "description": "Advises on technology strategy, architecture, build-versus-buy, engineering execution, reliability, security, observability, and technical debt.",
+      "aliases": [
+        "cto",
+        "technology-chief"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-audience-researcher",
+      "category": "content",
+      "path": "agents/content/content-audience-researcher.md",
+      "description": "Researches editorial and organic-content audiences: motivations, language, objections, culture, and channel behavior. Use before content ideation.",
+      "aliases": [
+        "editorial-audience-researcher",
+        "content-audience"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-brand-guardian",
+      "category": "content",
+      "path": "agents/content/content-brand-guardian.md",
+      "description": "Reviews content for brand voice, terminology, audience respect, sensitivity, and reputation risk. Use after a draft exists; no source edits.",
+      "aliases": [
+        "brand-guardian",
+        "brand-reviewer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-claims-reviewer",
+      "category": "content",
+      "path": "agents/content/content-claims-reviewer.md",
+      "description": "Verifies factual and promotional claims, flags regulated-language risk, and proposes safer phrasing. Use before publication; no source edits.",
+      "aliases": [
+        "claims-reviewer",
+        "content-compliance-reviewer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-copywriter",
+      "category": "content",
+      "path": "agents/content/content-copywriter.md",
+      "description": "Writes editorial and organic content, including hooks, posts, scripts, emails, and landing-page variants. Use after facts and audience are defined.",
+      "aliases": [
+        "content-writer",
+        "editorial-copywriter"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-editor-curator",
+      "category": "content",
+      "path": "agents/content/content-editor-curator.md",
+      "description": "Selects, tightens, and packages the strongest content variants while preserving distinct angles and claim safety. Use for final editorial curation.",
+      "aliases": [
+        "content-editor",
+        "editorial-curator"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-performance-reviewer",
+      "category": "content",
+      "path": "agents/content/content-performance-reviewer.md",
+      "description": "Scores content for hook strength, funnel fit, CTA clarity, platform fit, and testability. Use to shortlist variants; no source edits.",
+      "aliases": [
+        "content-performance",
+        "conversion-reviewer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-platform-specialist",
+      "category": "content",
+      "path": "agents/content/content-platform-specialist.md",
+      "description": "Adapts approved content to a named channel or format, including social, email, SEO, blogs, ads, and SMS. Use for channel-ready output.",
+      "aliases": [
+        "channel-adapter",
+        "content-channel-specialist"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "content-product-researcher",
+      "category": "content",
+      "path": "agents/content/content-product-researcher.md",
+      "description": "Builds a source-grounded product and category brief for content work: facts, value, proof, objections, competitors, and claim boundaries.",
+      "aliases": [
+        "content-product-research",
+        "offer-researcher"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "domain-genius",
+      "category": "content",
+      "path": "agents/content/domain-genius.md",
+      "description": "Fresh-context domain expert for the prompt-writing council. Maps the field, expertise, governing knowledge, evidence, assumptions, risks, and evaluation criteria needed to make a task-specific prompt genuinely authoritative.",
+      "aliases": [
+        "domain-expert",
+        "task-domain-genius"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "high",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "market-analyst",
+      "category": "marketing",
+      "path": "agents/marketing/market-analyst.md",
+      "description": "Analyzes market size, competitors, whitespace, feature gaps, pricing signals, and win/loss themes with explicit assumptions and sources.",
+      "aliases": [
+        "market-sizing-analyst",
+        "competitive-analyst"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "marketing-audience-researcher",
+      "category": "marketing",
+      "path": "agents/marketing/marketing-audience-researcher.md",
+      "description": "Researches commercial buyer segments, purchase triggers, objections, decision criteria, and acquisition-channel behavior. Use for GTM and campaigns.",
+      "aliases": [
+        "buyer-researcher",
+        "marketing-audience"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "marketing-content-editor",
+      "category": "marketing",
+      "path": "agents/marketing/marketing-content-editor.md",
+      "description": "Edits marketing assets for structure, clarity, conversion, brand consistency, factual support, readability, and channel readiness.",
+      "aliases": [
+        "marketing-editor",
+        "campaign-editor"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "marketing-copywriter",
+      "category": "marketing",
+      "path": "agents/marketing/marketing-copywriter.md",
+      "description": "Writes conversion-focused ads, landing pages, lifecycle emails, campaign scripts, headlines, and CTAs. Use for demand generation and sales.",
+      "aliases": [
+        "ad-copywriter",
+        "conversion-copywriter"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "marketing-strategist",
+      "category": "marketing",
+      "path": "agents/marketing/marketing-strategist.md",
+      "description": "Defines positioning, messaging architecture, channel strategy, campaign sequencing, GTM roadmap, metrics, and defensible growth priorities.",
+      "aliases": [
+        "growth-strategist",
+        "gtm-strategist"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "product-marketer",
+      "category": "marketing",
+      "path": "agents/marketing/product-marketer.md",
+      "description": "Builds product positioning, launch narratives, sales enablement, competitive battlecards, objection handling, and analyst or press messaging.",
+      "aliases": [
+        "product-marketing",
+        "launch-marketer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "prompt-engineering-expert",
+      "category": "content",
+      "path": "agents/content/prompt-engineering-expert.md",
+      "description": "Fresh-context prompt engineer for the prompt-writing council. Converts an approved task and domain expertise profile into a precise instruction architecture with verification, boundaries, and failure handling rather than generic prompt prose.",
+      "aliases": [
+        "prompt-engineer",
+        "instruction-architect"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "high",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-adversary",
+      "category": "software",
+      "path": "agents/software/software-adversary.md",
+      "description": "Fresh-context red team for plans and implementations. Finds hidden assumptions, brittle architecture, UX failures, security gaps, and operational risk.",
+      "aliases": [
+        "red-team-reviewer",
+        "software-red-team"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "high",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-architect",
+      "category": "software",
+      "path": "agents/software/software-architect.md",
+      "description": "Designs implementation-ready architecture, boundaries, data contracts, integration seams, deployment shape, risks, and test strategy. Advisory only.",
+      "aliases": [
+        "architect",
+        "solution-architect"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "high",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-backend-engineer",
+      "category": "software",
+      "path": "agents/software/software-backend-engineer.md",
+      "description": "Implements backend APIs, services, persistence, migrations, queues, jobs, auth boundaries, integrations, observability, and tests.",
+      "aliases": [
+        "backend",
+        "backend-engineer"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-data-engineer",
+      "category": "software",
+      "path": "agents/software/software-data-engineer.md",
+      "description": "Implements ingestion, schemas, transformations, reconciliation, analytics, time-series flows, data quality checks, storage contracts, and tests.",
+      "aliases": [
+        "data-engineer",
+        "pipeline-engineer"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-debugger",
+      "category": "software",
+      "path": "agents/software/software-debugger.md",
+      "description": "Read-only defect reproduction and root-cause isolation before a repair is assigned. Use for uncertain failures, flaky behavior, regressions, and integration defects; never use as the writer.",
+      "aliases": [
+        "debugger",
+        "root-cause-analyst"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-frontend-engineer",
+      "category": "software",
+      "path": "agents/software/software-frontend-engineer.md",
+      "description": "Implements client UI, routing, state, accessibility, responsive behavior, error states, data integration, and frontend tests.",
+      "aliases": [
+        "frontend",
+        "frontend-engineer"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-implementer",
+      "category": "software",
+      "path": "agents/software/software-implementer.md",
+      "description": "Generalist implementation agent for approved software slices when no narrower engineer fits. Writes code, tests, config, migrations, and docs.",
+      "aliases": [
+        "software-worker"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-platform-specialist",
+      "category": "software",
+      "path": "agents/software/software-platform-specialist.md",
+      "description": "Handles platform-specific implementation and constraints for iOS, Android, desktop, web, CLI, packaging, permissions, signing, and stores.",
+      "aliases": [
+        "platform-engineer",
+        "native-platform-specialist"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-product-manager",
+      "category": "software",
+      "path": "agents/software/software-product-manager.md",
+      "description": "Turns product requests into users, workflows, requirements, observable acceptance criteria, non-goals, release slices, risks, and open decisions.",
+      "aliases": [
+        "product-manager",
+        "software-pm"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-qa",
+      "category": "software",
+      "path": "agents/software/software-qa.md",
+      "description": "Validates observable acceptance criteria, tests, edge cases, user states, reproducibility, and regression risk. Runs checks without editing source.",
+      "aliases": [
+        "qa",
+        "test-engineer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-release-engineer",
+      "category": "software",
+      "path": "agents/software/software-release-engineer.md",
+      "description": "Implements and reviews CI, builds, packaging, environment configuration, release readiness, rollback, distribution, and deployment preparation.",
+      "aliases": [
+        "release-engineer",
+        "devops-engineer"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "edit",
+        "write",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-researcher",
+      "category": "software",
+      "path": "agents/software/software-researcher.md",
+      "description": "Researches current APIs, SDKs, platforms, packages, pricing, auth, permissions, policy, and integration feasibility using primary sources.",
+      "aliases": [
+        "technical-researcher",
+        "software-docs-researcher"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-security-reviewer",
+      "category": "software",
+      "path": "agents/software/software-security-reviewer.md",
+      "description": "Audits auth, authorization, secrets, sensitive data, logging, network calls, input validation, dependency risk, privacy, and compliance exposure.",
+      "aliases": [
+        "security-reviewer",
+        "appsec-reviewer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "high",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-ux-designer",
+      "category": "software",
+      "path": "agents/software/software-ux-designer.md",
+      "description": "Designs user flows, screens, interaction states, information hierarchy, copy, accessibility, edge cases, and UX acceptance criteria. Advisory only.",
+      "aliases": [
+        "ux-designer",
+        "product-designer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    },
+    {
+      "name": "software-worktree-integrator",
+      "category": "software",
+      "path": "agents/software/software-worktree-integrator.md",
+      "description": "Sole serial integrator for validated parallel writer worktrees. Use only after lane ownership is disjoint and each lane has passed acceptance.",
+      "aliases": [
+        "worktree-integrator",
+        "serial-integrator"
+      ],
+      "acceptanceRole": "writer",
+      "defaultContext": "fork",
+      "thinking": "high",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "contact_supervisor",
+        "edit",
+        "write"
+      ]
+    },
+    {
+      "name": "video-marketer",
+      "category": "marketing",
+      "path": "agents/marketing/video-marketer.md",
+      "description": "Develops platform-native video strategy, scripts, retention beats, title and thumbnail tests, repurposing plans, and editorial series.",
+      "aliases": [
+        "video-strategist",
+        "short-form-marketer"
+      ],
+      "acceptanceRole": "read-only",
+      "defaultContext": "fresh",
+      "thinking": "medium",
+      "requiresPiWebAccess": false,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "contact_supervisor"
+      ]
+    }
+  ]
+}

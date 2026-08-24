@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+zero=0000000000000000000000000000000000000000
+protected=false
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$remote_ref" = "refs/heads/main" ] || continue
+  protected=true
+  if [ "$local_sha" = "$zero" ]; then
+    echo "pre-push: refusing deletion of origin/main" >&2
+    exit 1
+  fi
+  if [ "$remote_sha" != "$zero" ] && ! git merge-base --is-ancestor "$remote_sha" "$local_sha"; then
+    echo "pre-push: origin/main must be a fast-forward update" >&2
+    exit 1
+  fi
+done
+
+if [ "$protected" = true ]; then
+  npm test
+fi

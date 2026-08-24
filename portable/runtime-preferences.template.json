@@ -1,0 +1,7 @@
+{
+  "approvalMode": "manual",
+  "defaultWorkspace": "",
+  "modelAuto": false,
+  "modelFailover": true,
+  "modelCooldowns": {}
+}

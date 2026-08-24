@@ -1,0 +1,565 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.pi/schemas/task-contract.schema.json",
+  "title": "Pi Engineering Task Contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "taskId",
+    "goal",
+    "requirements",
+    "nonGoals",
+    "constraints",
+    "allowedPaths",
+    "protectedPaths",
+    "acceptanceCriteria",
+    "validation",
+    "mode",
+    "workspace",
+    "workspaceReason",
+    "writerLanes",
+    "approval",
+    "baseline",
+    "lanes",
+    "coordination"
+  ],
+  "properties": {
+    "taskId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{2,79}$"
+    },
+    "goal": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requirements": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/requirement"
+      }
+    },
+    "nonGoals": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowedPaths": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "protectedPaths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "acceptanceCriteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/criterion"
+      }
+    },
+    "validation": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/validation"
+      }
+    },
+    "documentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "boolean"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "required",
+        "paths"
+      ]
+    },
+    "mode": {
+      "enum": [
+        "direct",
+        "delegate",
+        "debug",
+        "team",
+        "swarm",
+        "goal",
+        "ui",
+        "audit"
+      ]
+    },
+    "workspace": {
+      "enum": [
+        "shared",
+        "isolated-worktree",
+        "worktree-per-writer"
+      ]
+    },
+    "workspaceReason": {
+      "enum": [
+        "not-required",
+        "parallel-writers",
+        "risk-isolation",
+        "explicit-user-request"
+      ]
+    },
+    "writerLanes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4
+    },
+    "approval": {
+      "enum": [
+        "read-only",
+        "plan-gated-auto"
+      ]
+    },
+    "validationLevel": {
+      "enum": [
+        "targeted",
+        "standard",
+        "critical"
+      ],
+      "default": "standard"
+    },
+    "baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "sha",
+        "dirtyStateRecorded"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string",
+          "minLength": 7
+        },
+        "dirtyStateRecorded": {
+          "type": "boolean"
+        },
+        "branch": {
+          "type": "string"
+        }
+      }
+    },
+    "risk": {
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "default": "medium"
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/decision"
+      }
+    },
+    "lanes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lane"
+      }
+    },
+    "coordination": {
+      "$ref": "#/$defs/coordination"
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxAgents": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8
+        },
+        "maxWriterLanes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "maxCycles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "maxMinutes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "workspace": {
+            "const": "shared"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "workspaceReason": {
+            "const": "not-required"
+          },
+          "writerLanes": {
+            "maximum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workspace": {
+            "const": "isolated-worktree"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "workspaceReason": {
+            "enum": [
+              "risk-isolation",
+              "explicit-user-request"
+            ]
+          },
+          "writerLanes": {
+            "maximum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workspace": {
+            "const": "worktree-per-writer"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "workspaceReason": {
+            "enum": [
+              "parallel-writers",
+              "explicit-user-request"
+            ]
+          },
+          "writerLanes": {
+            "minimum": 2
+          },
+          "lanes": {
+            "minItems": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "swarm"
+          }
+        },
+        "required": ["mode"]
+      },
+      "then": {
+        "properties": {
+          "workspace": {
+            "const": "worktree-per-writer"
+          },
+          "workspaceReason": {
+            "const": "parallel-writers"
+          },
+          "writerLanes": {
+            "minimum": 2
+          },
+          "lanes": {
+            "minItems": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "audit"
+          }
+        },
+        "required": ["mode"]
+      },
+      "then": {
+        "properties": {
+          "writerLanes": {
+            "const": 0
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "requirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "text",
+        "priority",
+        "source"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^REQ-[0-9]{3,}$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "priority": {
+          "enum": [
+            "MUST",
+            "SHOULD",
+            "OPTIONAL"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "UNKNOWN",
+            "PROVEN",
+            "PARTIAL",
+            "MISSING",
+            "DEFECTIVE",
+            "SUPERSEDED",
+            "NOT_APPLICABLE",
+            "BLOCKED"
+          ]
+        }
+      }
+    },
+    "criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "text",
+        "evidenceType"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "evidenceType": {
+          "enum": [
+            "test",
+            "runtime",
+            "static",
+            "review",
+            "documentation",
+            "manual"
+          ]
+        }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "command",
+        "scope",
+        "required"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "lane",
+            "aggregate",
+            "both"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "decision",
+        "reason"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "approvedBy": {
+          "type": "string"
+        }
+      }
+    },
+    "lane": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "repository",
+        "cwd",
+        "decision",
+        "ownedPaths",
+        "protectedPaths",
+        "isolationPath",
+        "authority",
+        "nextGate",
+        "handoff",
+        "independenceReason",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ownedPaths": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "protectedPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "isolationPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authority": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nextGate": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handoff": {
+          "type": "string",
+          "minLength": 1
+        },
+        "independenceReason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "planned",
+            "active",
+            "review",
+            "integrated",
+            "blocked"
+          ]
+        }
+      }
+    },
+    "coordination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "messaging",
+        "integrationOwner",
+        "overlapPolicy"
+      ],
+      "properties": {
+        "board": {
+          "const": "pi-subagents-fleet"
+        },
+        "messaging": {
+          "const": "native-supervisor"
+        },
+        "integrationOwner": {
+          "const": "parent"
+        },
+        "overlapPolicy": {
+          "const": "reject"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,88 @@
+{
+  "version": 2,
+  "candidateVersion": "4.4.0",
+  "piCompatibility": ">=0.84.2 <0.85.0",
+  "piCore": {
+    "package": "@earendil-works/pi-coding-agent",
+    "version": "0.84.2",
+    "install": false
+  },
+  "selfPackage": "git:github.com/tradewithcash2025/Pi-Agent-setup@v4.4.0",
+  "packageIdentity": {
+    "name": "pi-developer-packages",
+    "version": "4.4.0"
+  },
+  "requiredResources": [
+    "agents",
+    "catalog.json",
+    "extensions/setup-reconciler/index.ts",
+    "extensions/git-safety/index.ts",
+    "extensions/goal/index.ts",
+    "extensions/engineering-controller/index.ts",
+    "extensions/conductor/index.ts",
+    "extensions/developer-board/index.ts",
+    "extensions/subagent-model-randomizer/index.ts",
+    "skills/double-check/SKILL.md",
+    "skills/elite-engineering-harness/SKILL.md",
+    "skills/engineering-evidence-gates/SKILL.md",
+    "skills/engineering-memory-policy/SKILL.md",
+    "skills/goal/SKILL.md",
+    "skills/harden-pi-package-runtime/SKILL.md",
+    "skills/prompt-writing-council/SKILL.md",
+    "skills/specialist-routing/SKILL.md",
+    "skills/worktree-orchestration/SKILL.md",
+    "prompts/write-gold-prompt.md",
+    "portable/keybindings.template.json",
+    "portable/subagent-config.template.json",
+    "portable/pi-lens-config.template.json",
+    "portable/hermes-memory-config.template.json"
+  ],
+  "packages": [
+    "git:github.com/tradewithcash2025/Pi-Agent-setup@v4.4.0"
+  ],
+  "umbrellaPackages": [
+    "@juicesharp/rpiv-ask-user-question",
+    "pi-hermes-memory",
+    "pi-lens",
+    "pi-subagents",
+    "pi-web-access"
+  ],
+  "legacyPackageSources": [
+    "npm:pi-web-access@0.24.2",
+    "npm:pi-subagents@0.55.0",
+    "npm:@juicesharp/rpiv-ask-user-question@2.7.0",
+    "npm:pi-lens@4.1.1",
+    "npm:pi-defender@1.9.1",
+    "npm:pi-extensions@0.1.66",
+    "npm:pi-hermes-memory@0.9.6",
+    "npm:context-mode@1.0.169",
+    "npm:pi-frontend-create@1.0.3",
+    "npm:pi-ui-workflow@0.2.11",
+    "npm:pi-clear@0.1.1",
+    "npm:pi-chrome@0.15.46",
+    "npm:pi-adaptive-thinking@0.2.2",
+    "npm:pi-superpowers@0.2.0",
+    "git:github.com/apmantza/pi-free@fd00e6929e06df6436ef3b7f35eff138ca1a5805",
+    "git:github.com/paoloanzn/pi-black@aa20fe56ab810583422906de115abc8dab9537b0"
+  ],
+  "runtimePreferences": "portable/runtime-preferences.template.json",
+  "keybindings": "portable/keybindings.template.json",
+  "subagentConfig": "portable/subagent-config.template.json",
+  "piLensConfig": "portable/pi-lens-config.template.json",
+  "hermesMemoryConfig": "portable/hermes-memory-config.template.json",
+  "ownedSettings": [
+    "theme",
+    "defaultProvider",
+    "defaultModel",
+    "defaultThinkingLevel",
+    "transport",
+    "retry",
+    "enableSkillCommands",
+    "packages",
+    "subagents"
+  ],
+  "hooks": {
+    "path": ".githooks",
+    "installer": "scripts/install-git-hooks.mjs"
+  }
+}

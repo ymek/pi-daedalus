@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradewithcash2025.github.io/pi-agent-setup/schemas/work-safe-endpoints.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "allowedProviders", "allowedModels", "inferenceHosts", "loginHosts", "installHosts", "proxyHosts", "denyUnknown"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "allowedProviders": { "const": ["anthropic", "github-copilot"] },
+    "allowedModels": { "type": "object", "required": ["anthropic", "github-copilot"], "additionalProperties": false, "properties": { "anthropic": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string" } }, "github-copilot": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string" } } } },
+    "inferenceHosts": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z0-9.-]+$" } },
+    "loginHosts": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z0-9.-]+$" } },
+    "installHosts": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z0-9.-]+$" } },
+    "proxyHosts": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z0-9.-]+$" } },
+    "denyUnknown": { "const": true }
+  }
+}

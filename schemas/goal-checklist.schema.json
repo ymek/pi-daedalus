@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradewithcash2025.github.io/pi-agent-setup/schemas/goal-checklist.schema.json",
+  "title": "Pi Goal Checklist and Lane State v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "revision", "items", "lanes"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "revision": { "type": "integer", "minimum": 0 },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "text", "priority", "source", "addedInVersion", "status", "evidenceRevision", "allowedPaths"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+          "text": { "type": "string", "minLength": 1 },
+          "priority": { "enum": ["MUST", "SHOULD", "OPTIONAL"] },
+          "source": { "enum": ["original", "derived", "user", "scope-change"] },
+          "addedInVersion": { "type": "integer", "minimum": 1 },
+          "status": { "enum": ["UNKNOWN", "PROVEN", "PARTIAL", "MISSING", "BLOCKED"] },
+          "evidenceRevision": { "type": "integer", "minimum": -1 },
+          "allowedPaths": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+          "promptArtifact": { "type": "string" },
+          "promptDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "lanes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["taskId", "nativeRunId", "agent", "authority", "state", "attempt", "retryCap", "recoveryHistory", "eventKeys"],
+        "properties": {
+          "taskId": { "type": "string" },
+          "nativeRunId": { "type": "string" },
+          "agent": { "type": "string" },
+          "authority": { "enum": ["read-only", "writer"] },
+          "state": { "enum": ["pending", "running", "attention", "failed", "retry-planned", "accepted", "terminal"] },
+          "attempt": { "type": "integer", "minimum": 1 },
+          "retryCap": { "type": "integer", "minimum": 0, "maximum": 10 },
+          "leaseId": { "type": "string" },
+          "worktree": { "type": "string" },
+          "branch": { "type": "string" },
+          "model": { "type": "string" },
+          "thinking": { "enum": ["low", "medium", "high"] },
+          "failureClass": { "type": "string" },
+          "recovery": { "enum": ["steer", "resume", "relaunch"] },
+          "recoveryHistory": { "type": "array", "items": { "enum": ["steer", "resume", "relaunch"] }, "maxItems": 10 },
+          "promptArtifact": { "type": "string" },
+          "promptDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "handoffArtifact": { "type": "string" },
+          "acceptedRevision": { "type": "integer", "minimum": 0 },
+          "eventKeys": { "type": "array", "items": { "type": "string" }, "uniqueItems": true, "maxItems": 100 }
+        }
+      }
+    }
+  }
+}

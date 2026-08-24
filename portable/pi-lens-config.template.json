@@ -1,0 +1,12 @@
+{
+  "lens": { "enabled": true },
+  "lsp": { "enabled": false },
+  "format": { "enabled": false, "mode": "deferred" },
+  "autofix": { "enabled": false },
+  "tests": { "enabled": false },
+  "opengrep": { "enabled": false },
+  "readGuard": { "enabled": true },
+  "contextInjection": { "enabled": false },
+  "widget": { "visible": false },
+  "tools": { "lazy": true }
+}

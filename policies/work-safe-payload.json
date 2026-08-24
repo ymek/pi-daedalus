@@ -1,0 +1,40 @@
+{
+  "$schema": "../schemas/work-safe-payload.schema.json",
+  "schemaVersion": 1,
+  "profile": "work-safe",
+  "default": "deny",
+  "allowedFields": [
+    "summary",
+    "target",
+    "allowedPaths",
+    "acceptance",
+    "provenance",
+    "confirmed"
+  ],
+  "limits": {
+    "summary": 512,
+    "target": 256,
+    "allowedPaths": 20,
+    "allowedPathLength": 256,
+    "acceptance": 10,
+    "acceptanceLength": 512,
+    "provenance": 256
+  },
+  "deniedFields": [
+    "credentials",
+    "auth",
+    "tokens",
+    "fullHistory",
+    "fullPrompt",
+    "providerErrorBody",
+    "crossLanePayload",
+    "unrelatedQueueItems"
+  ],
+  "display": {
+    "rawPayload": false,
+    "rawProviderErrors": false,
+    "fullPrompt": false,
+    "credentialMaterial": false
+  },
+  "semantics": "Only bounded task-scoped summaries and references may cross a work-safe lane boundary. Unknown fields are dropped, recognized secret patterns are redacted, and payload minimization never grants execution authority."
+}

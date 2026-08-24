@@ -1,0 +1,11 @@
+{
+  "name": "adaptive-thinking-policy",
+  "owner": "pi-adaptive-thinking",
+  "rules": [
+    "Do not pin a model or provider in specialist agent files.",
+    "Use low/medium effort for bounded retrieval and deterministic checks.",
+    "Use high effort for architecture, ambiguous debugging, security, integration conflicts, and final synthesis.",
+    "A reasoning-budget extension does not replace acceptance criteria, tests, or retry caps.",
+    "Verify whether adaptive settings propagate to child sessions; otherwise set child effort explicitly at launch."
+  ]
+}

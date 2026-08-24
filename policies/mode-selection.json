@@ -1,0 +1,77 @@
+{
+  "version": 2,
+  "axes": {
+    "orchestration": [
+      "direct",
+      "delegate",
+      "debug",
+      "team",
+      "swarm",
+      "goal",
+      "ui",
+      "audit"
+    ],
+    "workspace": [
+      "shared",
+      "isolated-worktree",
+      "worktree-per-writer"
+    ],
+    "workspaceReason": [
+      "not-required",
+      "parallel-writers",
+      "risk-isolation",
+      "explicit-user-request"
+    ],
+    "approval": [
+      "read-only",
+      "plan-gated-auto"
+    ],
+    "validation": [
+      "targeted",
+      "standard",
+      "critical"
+    ],
+    "persistence": [
+      "ephemeral",
+      "checkpointed-goal",
+      "validated-memory"
+    ]
+  },
+  "selectionRules": [
+    {
+      "when": "normal single-writer or read-only work",
+      "mode": "direct|delegate|debug|team|goal|ui|audit",
+      "workspace": "shared",
+      "workspaceReason": "not-required"
+    },
+    {
+      "when": "two or more independent writer lanes with disjoint ownership",
+      "mode": "swarm",
+      "workspace": "worktree-per-writer",
+      "workspaceReason": "parallel-writers"
+    },
+    {
+      "when": "a broad or risky change needs an abandonable isolated branch and the task contract records the risk",
+      "mode": "any implementation mode",
+      "workspace": "isolated-worktree",
+      "workspaceReason": "risk-isolation"
+    },
+    {
+      "when": "the user explicitly requests a worktree",
+      "mode": "any implementation mode",
+      "workspace": "isolated-worktree|worktree-per-writer",
+      "workspaceReason": "explicit-user-request"
+    }
+  ],
+  "hardRules": [
+    "Shared workspace is the default",
+    "Dirty repository state alone never forces a worktree",
+    "Read-only parallel lanes do not need worktrees unless test isolation requires it",
+    "No nested swarm",
+    "No parallel writers in one worktree",
+    "Parallel writers require disjoint lane contracts and one worktree per writer",
+    "One writer per overlapping path set",
+    "One serial integrator for multiple writer lanes",
+    "Fresh affected validation after every source change"
+  ]
+}
