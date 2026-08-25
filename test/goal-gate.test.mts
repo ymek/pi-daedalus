@@ -214,6 +214,18 @@ async function gate(tool: Tool, input: Record<string, unknown>, cwd: string) {
   return tool.execute("gate", input, undefined, undefined, ctx(cwd));
 }
 
+test("software QA persists complete command receipts in its authoritative report", async () => {
+  const contract = await readFile(
+    new URL("../agents/software/software-qa.md", import.meta.url),
+    "utf8",
+  );
+  assert.match(contract, /exact command/i);
+  assert.match(contract, /exit code/i);
+  assert.match(contract, /bounded stdout\/stderr/i);
+  assert.match(contract, /NOT RUN.*concrete reason/is);
+  assert.match(contract, /persisted.*report.*not only.*transcript/is);
+});
+
 test("published goal gate schema matches persisted task constraints", async () => {
   const schema = JSON.parse(
     await readFile(
@@ -325,6 +337,212 @@ test("research gate derives revision and materializes supplied inline evidence",
   }
 });
 
+test("research gate replaces rewritten workspace reports with authenticated child bytes", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-rewritten-child-evidence-"));
+  const sessionRoot = await mkdtemp(
+    join(tmpdir(), "goal-rewritten-child-session-"),
+  );
+  try {
+    const fixture = await completedSubagentFixture(cwd, sessionRoot);
+    await writeNewGoal(cwd, "Audit the right panel", fixture.parentSession);
+    const tool = harness().tools.goal_gate;
+    const goalCtx = ctx(
+      cwd,
+      false,
+      fixture.parentSession,
+      undefined,
+      fixture.entries,
+      fixture.parentSession,
+    );
+    await tool.execute(
+      "contract",
+      {
+        action: "contract_ready",
+        summary: "contract complete",
+        contract: {
+          condition: "The right-panel audit is evidence backed.",
+          verification: "Inspect the completed QA report.",
+          constraints: "Preserve source and session isolation.",
+          boundaries: "The current workspace and its child run are in scope.",
+          blockedStop: "Stop when child provenance cannot be authenticated.",
+        },
+      },
+      undefined,
+      undefined,
+      goalCtx,
+    );
+    const rewritten = join(cwd, "right-panel-qa.md");
+    await writeFile(
+      rewritten,
+      "# QA summary\n\nThe child report passed, except details were omitted.\n",
+    );
+
+    const result = await tool.execute(
+      "research",
+      {
+        action: "research_ready",
+        summary: "rewritten child report supplied",
+        evidence: [
+          {
+            summary: "Read-only child QA report",
+            artifact: rewritten,
+            reviewer: fixture.reviewer,
+            runId: fixture.childRunId,
+          },
+        ],
+      },
+      undefined,
+      undefined,
+      goalCtx,
+    );
+    assert.equal(result.details.phase, "plan");
+    const artifactsRoot = join(
+      dirname(goalStatePath(cwd, fixture.parentSession)),
+      "artifacts",
+    );
+    const artifacts = await readdir(artifactsRoot);
+    assert.equal(artifacts.length, 1);
+    assert.equal(
+      await readFile(join(artifactsRoot, artifacts[0]!), "utf8"),
+      "authenticated child QA evidence",
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(sessionRoot, { recursive: true, force: true });
+  }
+});
+
+test("automatic child evidence recovery rejects ambiguous authoritative outputs", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-ambiguous-child-evidence-"));
+  const sessionRoot = await mkdtemp(
+    join(tmpdir(), "goal-ambiguous-child-session-"),
+  );
+  try {
+    const fixture = await completedSubagentFixture(cwd, sessionRoot, {
+      ambiguousChildOutput: true,
+    });
+    await writeNewGoal(cwd, "Audit the right panel", fixture.parentSession);
+    const tool = harness().tools.goal_gate;
+    const goalCtx = ctx(
+      cwd,
+      false,
+      fixture.parentSession,
+      undefined,
+      fixture.entries,
+      fixture.parentSession,
+    );
+    await tool.execute(
+      "contract",
+      {
+        action: "contract_ready",
+        summary: "contract complete",
+        contract: {
+          condition: "The right-panel audit is evidence backed.",
+          verification: "Inspect the completed QA report.",
+          constraints: "Preserve source and session isolation.",
+          boundaries: "The current workspace and its child run are in scope.",
+          blockedStop: "Stop when child provenance cannot be authenticated.",
+        },
+      },
+      undefined,
+      undefined,
+      goalCtx,
+    );
+    const rewritten = join(cwd, "ambiguous-right-panel-qa.md");
+    await writeFile(rewritten, "# Rewritten QA summary\n");
+
+    await assert.rejects(
+      tool.execute(
+        "research",
+        {
+          action: "research_ready",
+          summary: "ambiguous child report supplied",
+          evidence: [
+            {
+              kind: "qa-report",
+              summary: "Read-only child QA report",
+              artifact: rewritten,
+              reviewer: fixture.reviewer,
+              runId: fixture.childRunId,
+            },
+          ],
+        },
+        undefined,
+        undefined,
+        goalCtx,
+      ),
+      /ambiguous authoritative output paths/i,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(sessionRoot, { recursive: true, force: true });
+  }
+});
+
+test("explicit child evidence rejects ambiguous authoritative outputs without a kind label", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-ambiguous-explicit-evidence-"));
+  const sessionRoot = await mkdtemp(
+    join(tmpdir(), "goal-ambiguous-explicit-session-"),
+  );
+  try {
+    const fixture = await completedSubagentFixture(cwd, sessionRoot, {
+      ambiguousChildOutput: true,
+    });
+    await writeNewGoal(cwd, "Audit the right panel", fixture.parentSession);
+    const tool = harness().tools.goal_gate;
+    const goalCtx = ctx(
+      cwd,
+      false,
+      fixture.parentSession,
+      undefined,
+      fixture.entries,
+      fixture.parentSession,
+    );
+    await tool.execute(
+      "contract",
+      {
+        action: "contract_ready",
+        summary: "contract complete",
+        contract: {
+          condition: "The right-panel audit is evidence backed.",
+          verification: "Inspect the completed QA report.",
+          constraints: "Preserve source and session isolation.",
+          boundaries: "The current workspace and its child run are in scope.",
+          blockedStop: "Stop when child provenance cannot be authenticated.",
+        },
+      },
+      undefined,
+      undefined,
+      goalCtx,
+    );
+
+    await assert.rejects(
+      tool.execute(
+        "research",
+        {
+          action: "research_ready",
+          summary: "explicit ambiguous child report supplied",
+          evidence: [
+            {
+              summary: "Read-only child QA report",
+              artifact: fixture.outputPath,
+              reviewer: fixture.reviewer,
+              runId: fixture.childRunId,
+            },
+          ],
+        },
+        undefined,
+        undefined,
+        goalCtx,
+      ),
+      /ambiguous authoritative output paths/i,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(sessionRoot, { recursive: true, force: true });
+  }
+});
+
 async function completedSubagentFixture(
   cwd: string,
   sessionRoot: string,
@@ -332,6 +550,7 @@ async function completedSubagentFixture(
     symlinkOutput?: boolean;
     completed?: boolean;
     largeChildSession?: boolean;
+    ambiguousChildOutput?: boolean;
   } = {},
 ) {
   const parentSession = join(sessionRoot, "parent.jsonl");
@@ -388,6 +607,37 @@ async function completedSubagentFixture(
   );
   if (options.largeChildSession)
     await truncate(childSession, 65 * 1024 * 1024);
+  if (options.ambiguousChildOutput) {
+    const alternateOutput = join(outputRoot, "alternate-qa.md");
+    const alternateChildSession = join(
+      sessionRoot,
+      "parent",
+      childRunId,
+      "run-1",
+      "session.jsonl",
+    );
+    await mkdir(dirname(alternateChildSession), { recursive: true });
+    await writeFile(alternateOutput, "ambiguous child QA evidence");
+    await writeFile(
+      alternateChildSession,
+      [
+        JSON.stringify({ type: "session", version: 3, cwd }),
+        JSON.stringify({
+          type: "message",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `**Output:**\nWrite your findings to exactly this path: ${alternateOutput}\nThis path is authoritative for this run.`,
+              },
+            ],
+          },
+        }),
+        "",
+      ].join("\n"),
+    );
+  }
   await writeFile(
     siblingChildSession,
     [

@@ -17,12 +17,13 @@ The canonical development checkout remains:
 
 ## Automated evidence
 
-- Root unit and integration suite: **314/314 passed**.
+- Root unit and integration suite: **322/322 passed**.
 - Hermes memory concurrency and filesystem suite: **107/107 passed**.
 - Hermes TypeScript typecheck: passed with no diagnostics.
 - Controller focused suite: **35/35 passed**.
 - Conductor focused suite: **21/21 passed**.
-- Goal-gate focused suite: **43/43 passed**.
+- Goal-gate focused suite: **47/47 passed**.
+- Developer Board focused suite: **26/26 passed**.
 - Portable transaction suite: **18/18 passed**.
 - Clean-install environment isolation regression: **1/1 passed**.
 - npm install scripts are version-pinned and strict-allow enforced. The only
@@ -98,6 +99,19 @@ runtime warnings from the repaired candidate.
   goal-local storage. Failed, foreign, sibling, arbitrary, symlinked, and
   concurrently replaced sources are rejected. Long child sessions are checked
   from a stable bounded prefix instead of being blocked by unrelated history.
+- A rewritten workspace QA summary that identifies a completed reviewer/run is
+  replaced automatically with that child's unique authenticated authoritative
+  output. Missing or ambiguous output contracts fail closed, including direct
+  external-path submissions without a caller-supplied evidence kind. QA agents
+  persist exact commands, exit codes, bounded stdout/stderr, and concrete
+  `NOT RUN` reasons in the authoritative report artifact.
+- Developer Board startup now reports one truthful loading state, performs Git
+  metadata probes asynchronously and concurrently, shares one project load per
+  UI refresh, preserves selected work and required summaries at the 38×20
+  minimum panel size, uses the live terminal height, accepts grapheme-safe
+  Unicode filters, and renders refresh timestamps. Native lifecycle updates are
+  monotonic per run, while canonical accepted/terminal lanes retire matching
+  stale transient progress and activity without crossing session boundaries.
 - Legacy PASS state without a source fingerprint restores as retryable
   attention-required state; it never adopts a fresh fingerprint as proof of
   old work.

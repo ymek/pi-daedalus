@@ -826,7 +826,7 @@ function goalContext(
     snapshot.originalRequest.length <= 2000
       ? snapshot.originalRequest
       : `${snapshot.originalRequest.slice(0, 1600)}\n… [directive truncated; canonical bytes remain in ${snapshot.path}]`;
-  return `[SYSTEM GOAL RUNTIME]\nAuthoritative directive:\n${directive}\n\nphase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"} · checklistRevision=${snapshot.fields.checklist_revision ?? "0"} · planApproved=${snapshot.fields.plan_approved ?? "false"} · promptCouncil=${snapshot.fields.prompt_council ?? "optional"} · reviewMode=${snapshot.fields.review_mode ?? "final-only"} · qualityRound=${snapshot.fields.review_round ?? "0"} · doubleCheckStarted=${snapshot.fields.double_check_started ?? "false"} · artifactDirectory=${join(dirname(snapshot.path), "artifacts")}.\nUse goal_gate for transitions; prose cannot complete the goal. Derive missing MUST requirements only when they are necessary for the requested observable result or safety; do not broaden product scope. Inspect logical invariants, callers, negative paths, integration wiring, and relevant simplicity/cohesion/duplication risks. Prompt council is skipped unless research_ready explicitly marks it required. Source edits remain available throughout the workflow; every byte change invalidates downstream proof. Do not relaunch completed work or create a second controller. Final-only review is the default. The double-check phase must run the expanded double-check skill; any repair rolls the phase back to fresh validation and review.`;
+  return `[SYSTEM GOAL RUNTIME]\nAuthoritative directive:\n${directive}\n\nphase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"} · checklistRevision=${snapshot.fields.checklist_revision ?? "0"} · planApproved=${snapshot.fields.plan_approved ?? "false"} · promptCouncil=${snapshot.fields.prompt_council ?? "optional"} · reviewMode=${snapshot.fields.review_mode ?? "final-only"} · qualityRound=${snapshot.fields.review_round ?? "0"} · doubleCheckStarted=${snapshot.fields.double_check_started ?? "false"} · artifactDirectory=${join(dirname(snapshot.path), "artifacts")}.\nUse goal_gate for transitions; prose cannot complete the goal. When a completed child returns an authoritative output path, supply that exact path directly to goal_gate. Never copy, rewrite, or summarize child evidence before supplying it. Derive missing MUST requirements only when they are necessary for the requested observable result or safety; do not broaden product scope. Inspect logical invariants, callers, negative paths, integration wiring, and relevant simplicity/cohesion/duplication risks. Prompt council is skipped unless research_ready explicitly marks it required. Source edits remain available throughout the workflow; every byte change invalidates downstream proof. Do not relaunch completed work or create a second controller. Final-only review is the default. The double-check phase must run the expanded double-check skill; any repair rolls the phase back to fresh validation and review.`;
 }
 
 async function continueActiveGoal(
@@ -1878,16 +1878,16 @@ function authoritativeChildOutputPath(text: string): string | undefined {
   return outputPath;
 }
 
-function childSessionAuthorizesArtifact(
+function authoritativeChildOutputPaths(
   parentSession: string,
   childRunId: string,
   workspace: string,
-  canonicalArtifact: string,
-): boolean {
+): string[] {
   const parentStem = basename(parentSession, extname(parentSession));
   const childRoot = join(dirname(parentSession), parentStem, childRunId);
-  if (!existsSync(childRoot) || lstatSync(childRoot).isSymbolicLink()) return false;
+  if (!existsSync(childRoot) || lstatSync(childRoot).isSymbolicLink()) return [];
   const canonicalChildRoot = realpathSync(childRoot);
+  const authorizedPaths = new Set<string>();
   for (const entry of readdirSync(childRoot, { withFileTypes: true })) {
     if (!entry.isDirectory() || !/^run-\d+$/.test(entry.name)) continue;
     const sessionPath = join(childRoot, entry.name, "session.jsonl");
@@ -1924,17 +1924,13 @@ function childSessionAuthorizesArtifact(
       const authorized = authoritativeChildOutputPath(
         sessionEntryText(firstUserMessage),
       );
-      if (
-        authorized &&
-        isAbsolute(authorized) &&
-        realpathSync(authorized) === canonicalArtifact
-      )
-        return true;
+      if (authorized && isAbsolute(authorized))
+        authorizedPaths.add(resolve(authorized));
     } catch {
       // A stale or malformed child session cannot authenticate current evidence.
     }
   }
-  return false;
+  return [...authorizedPaths];
 }
 
 function invalidExternalArtifact(reason: string): never {
@@ -2026,14 +2022,28 @@ function authenticatedSubagentOutput(
     )
       return invalidExternalArtifact("the child transcript is outside the parent artifact store");
     const workspace = realpathSync(ctx.cwd);
-    if (
-      !childSessionAuthorizesArtifact(
-        parentSession,
-        evidence.runId,
-        workspace,
-        canonicalArtifact,
-      )
-    )
+    const authoritativePaths = authoritativeChildOutputPaths(
+      parentSession,
+      evidence.runId,
+      workspace,
+    );
+    if (authoritativePaths.length === 0)
+      return invalidExternalArtifact(
+        "the claimed child session has no authoritative output path",
+      );
+    if (authoritativePaths.length > 1)
+      return invalidExternalArtifact(
+        "the claimed child session has ambiguous authoritative output paths",
+      );
+    let canonicalAuthoritativePath: string;
+    try {
+      canonicalAuthoritativePath = realpathSync(authoritativePaths[0]!);
+    } catch {
+      return invalidExternalArtifact(
+        "the claimed child session's authoritative output is unavailable",
+      );
+    }
+    if (canonicalAuthoritativePath !== canonicalArtifact)
       return invalidExternalArtifact(
         "the claimed child session does not authorize this exact output path",
       );
@@ -2049,6 +2059,44 @@ function authenticatedSubagentOutput(
   }
 }
 
+function authenticatedAuthoritativeChildOutput(
+  ctx: ExtensionContext,
+  evidence: GoalEvidence,
+): Readonly<{ root: string; path: string; bytes: Buffer }> {
+  if (
+    !evidence.runId ||
+    !evidence.reviewer ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(evidence.runId) ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(evidence.reviewer)
+  )
+    return invalidExternalArtifact("reviewer or child runId is missing or malformed");
+  const parentPath = resolve(sessionId(ctx));
+  if (!existsSync(parentPath))
+    return invalidExternalArtifact("the current parent session file is unavailable");
+  const parentStat = lstatSync(parentPath);
+  if (parentStat.isSymbolicLink() || !parentStat.isFile())
+    return invalidExternalArtifact(
+      "the current parent session must be a non-symlink file",
+    );
+  const authorizedPaths = authoritativeChildOutputPaths(
+    realpathSync(parentPath),
+    evidence.runId,
+    realpathSync(ctx.cwd),
+  );
+  if (authorizedPaths.length === 0)
+    return invalidExternalArtifact(
+      "the claimed child session has no authoritative output path",
+    );
+  if (authorizedPaths.length > 1)
+    return invalidExternalArtifact(
+      "the claimed child session has ambiguous authoritative output paths",
+    );
+  return authenticatedSubagentOutput(ctx, {
+    ...evidence,
+    artifact: authorizedPaths[0],
+  });
+}
+
 async function normalizeEvidenceArtifacts(
   ctx: ExtensionContext,
   action: GoalGateInput["action"],
@@ -2062,19 +2110,40 @@ async function normalizeEvidenceArtifacts(
     if (!kind) return item;
     const workspace = realpathSync(cwd);
     const suppliedPath = item.artifact ? resolve(cwd, item.artifact) : undefined;
+    const claimsChildProvenance =
+      action === "research_ready" &&
+      Boolean(item.reviewer) &&
+      Boolean(item.runId);
     let authenticatedExternal:
       | Readonly<{ root: string; path: string; bytes: Buffer }>
       | undefined;
     if (suppliedPath && existsSync(suppliedPath)) {
       const canonical = realpathSync(suppliedPath);
-      if (canonical !== workspace && !canonical.startsWith(`${workspace}${sep}`))
+      const isWorkspaceLocal =
+        canonical === workspace || canonical.startsWith(`${workspace}${sep}`);
+      if (claimsChildProvenance && isWorkspaceLocal)
+        authenticatedExternal = authenticatedAuthoritativeChildOutput(
+          ctx,
+          item,
+        );
+      else if (!isWorkspaceLocal)
         authenticatedExternal = authenticatedSubagentOutput(ctx, item);
     }
+    if (claimsChildProvenance && !authenticatedExternal)
+      authenticatedExternal = authenticatedAuthoritativeChildOutput(ctx, item);
+    const materializedEvidence =
+      claimsChildProvenance && authenticatedExternal
+        ? {
+            ...item,
+            content: undefined,
+            artifact: authenticatedExternal.path,
+          }
+        : item;
     const materialized = await materializeGoalArtifact(
       cwd,
       currentSession,
       kind,
-      item,
+      materializedEvidence,
       { authenticatedExternal },
     );
     if (item.digest && item.digest !== materialized.digest)

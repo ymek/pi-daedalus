@@ -21,6 +21,7 @@ import developerBoardExtension, {
   friendlyModeLabel,
   printableFilterInput,
   projectAgentProgress,
+  readProjectStatus,
   renderDashboardLines,
   renderDeveloperBoardLines,
   projectTrackerStatus,
@@ -162,6 +163,12 @@ test("board groups work by attention and readiness with explainable progress", (
   assert.equal(friendlyModeLabel("future-mode"), "Other message (future-mode)");
   assert.equal(printableFilterInput("a"), "a");
   assert.equal(printableFilterInput("\u001b[97u"), "a");
+  assert.equal(printableFilterInput("é"), "é");
+  assert.equal(printableFilterInput("界"), "界");
+  assert.equal(printableFilterInput("😀"), "😀");
+  assert.equal(printableFilterInput("👩‍💻"), "👩‍💻");
+  assert.equal(printableFilterInput("\n"), undefined);
+  assert.equal(printableFilterInput("\u001b"), undefined);
   assert.deepEqual(
     filterBoardItems(view, "waiting child").items.map((entry) => entry.id),
     ["waiting-child"],
@@ -273,7 +280,7 @@ test("board layout is responsive and render lines never exceed width", () => {
   const large = buildDeveloperBoardView(
     ledger(
       Array.from({ length: 60 }, (_, index) =>
-        item(`bounded-${index}`, "queued"),
+        item(`bounded-${String(index).padStart(2, "0")}`, "queued"),
       ),
     ),
   );
@@ -282,6 +289,132 @@ test("board layout is responsive and render lines never exceed width", () => {
     assert.ok(
       renderDeveloperBoardLines(large, 80, 0, false, height).length <= height,
     );
+  const selectedBottom = renderDeveloperBoardLines(large, 80, 59, true, 9);
+  assert.ok(selectedBottom.length <= 9);
+  assert.ok(
+    selectedBottom.some((line) => /> bounded 59/.test(stripAnsi(line))),
+    selectedBottom.join("\n"),
+  );
+  assert.match(stripAnsi(selectedBottom.at(-1) ?? ""), /esc close/);
+  for (const maxRows of [5, 6]) {
+    const tinySelection = renderDeveloperBoardLines(
+      large,
+      80,
+      59,
+      true,
+      maxRows,
+    );
+    assert.ok(tinySelection.length <= maxRows);
+    assert.ok(
+      tinySelection.some((line) => /> bounded 59/.test(stripAnsi(line))),
+      tinySelection.join("\n"),
+    );
+  }
+});
+
+test("project status probes are asynchronous and start concurrently", async () => {
+  const scheduled: string[] = [];
+  let release = () => {};
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const pending = readProjectStatus("/workspace", async (args) => {
+    const command = args.join(" ");
+    scheduled.push(command);
+    await blocked;
+    if (command === "rev-parse --show-toplevel") return "/workspace";
+    if (command === "branch --show-current") return "feature/async";
+    if (command === "worktree list --porcelain")
+      return "worktree /workspace\n\nworktree /workspace-two";
+    if (command === "status --porcelain --untracked-files=normal")
+      return " M one.ts\n?? two.ts";
+    throw new Error(`Unexpected Git probe: ${command}`);
+  });
+
+  assert.ok(pending instanceof Promise);
+  await Promise.resolve();
+  assert.deepEqual(scheduled.sort(), [
+    "branch --show-current",
+    "rev-parse --show-toplevel",
+    "status --porcelain --untracked-files=normal",
+    "worktree list --porcelain",
+  ]);
+  release();
+  assert.deepEqual(await pending, {
+    name: "workspace",
+    root: "/workspace",
+    branch: "feature/async",
+    worktrees: 2,
+    dirty: 2,
+    available: true,
+  });
+});
+
+test("focused board uses terminal height and keeps the selected row visible", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-board-height-"));
+  try {
+    const path = taskLedgerPath(cwd, SESSION);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(
+      path,
+      `${JSON.stringify(
+        ledger(
+          Array.from({ length: 60 }, (_, index) =>
+            item(`height-${String(index).padStart(2, "0")}`, "queued"),
+          ),
+        ),
+      )}\n`,
+    );
+    const h = harness();
+    const ctx = context(cwd, "tui", []);
+    let rendered: string[] = [];
+    let unicodeFilter: string[] = [];
+    let clearedFilter: string[] = [];
+    (ctx.ui as any).custom = async (factory: any) => {
+      const component = factory(
+        { terminal: { columns: 90, rows: 12 }, requestRender() {} },
+        {
+          fg: (_color: string, value: string) => value,
+          bold: (value: string) => value,
+        },
+        undefined,
+        () => {},
+      );
+      component.handleInput("/");
+      component.handleInput("👩‍💻");
+      unicodeFilter = component.render(90);
+      component.handleInput("\u007f");
+      clearedFilter = component.render(90);
+      component.handleInput("\r");
+      for (let index = 0; index < 59; index += 1)
+        component.handleInput("\u001b[B");
+      component.handleInput("\r");
+      rendered = component.render(90);
+      return "close";
+    };
+
+    await h.commands["developer-board"].handler("open", ctx);
+    assert.ok(
+      unicodeFilter.some((line) => /Filter: 👩‍💻_/.test(stripAnsi(line))),
+      unicodeFilter.join("\n"),
+    );
+    assert.ok(
+      clearedFilter.some((line) => /Filter: _$/.test(stripAnsi(line))),
+      clearedFilter.join("\n"),
+    );
+    assert.ok(rendered.length <= 10, rendered.join("\n"));
+    assert.ok(
+      rendered.some((line) => /> height 59/.test(stripAnsi(line))),
+      rendered.join("\n"),
+    );
+    assert.ok(
+      rendered.some((line) => /Details: height-59/.test(stripAnsi(line))),
+      rendered.join("\n"),
+    );
+    assert.match(stripAnsi(rendered.at(-1) ?? ""), /esc close/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test("dashboard projects tracker revisions, persisted lanes, and honest absent states", () => {
@@ -395,12 +528,13 @@ test("dashboard projects tracker revisions, persisted lanes, and honest absent s
     retryPlanned: 1,
     acceptedTerminal: 1,
     items: [
-      { taskId: "proven", agent: "a", state: "running", attempt: 1, retryCap: 2 },
-      { taskId: "stale", agent: "b", state: "attention", attempt: 1, retryCap: 2 },
-      { taskId: "optional", agent: "c", state: "retry-planned", attempt: 1, retryCap: 2 },
-      { taskId: "done", agent: "d", state: "accepted", attempt: 1, retryCap: 2 },
+      { taskId: "proven", runId: "a", agent: "a", state: "running", attempt: 1, retryCap: 2 },
+      { taskId: "stale", runId: "b", agent: "b", state: "attention", attempt: 1, retryCap: 2 },
+      { taskId: "optional", runId: "c", agent: "c", state: "retry-planned", attempt: 1, retryCap: 2 },
+      { taskId: "done", runId: "d", agent: "d", state: "accepted", attempt: 1, retryCap: 2 },
       {
         taskId: "exhausted",
+        runId: "e",
         agent: "e",
         state: "terminal",
         attempt: 2,
@@ -418,6 +552,7 @@ test("dashboard projects tracker revisions, persisted lanes, and honest absent s
     projectAgentProgress(tracker).find((agent) => agent.taskId === "exhausted"),
     {
       taskId: "exhausted",
+      runId: "e",
       agent: "e",
       state: "terminal",
       attempt: 2,
@@ -489,6 +624,16 @@ test("dashboard renders mission control and agent communications as bounded halv
     lines.every((line) => stripAnsi(line).length <= 48),
     lines.join("\n"),
   );
+  // At a 120-column terminal the 26% persistent overlay is clamped to its
+  // actual 38-column minimum width.
+  const minimumLines = renderDashboardLines(dashboard, 38, 20, 3);
+  const minimum = stripAnsi(minimumLines.join("\n"));
+  assert.ok(minimumLines.every((line) => stripAnsi(line).length <= 38));
+  assert.match(minimum, /Queue 1 steer · 2 follow-up/);
+  assert.match(minimum, /Quality inactive · round 0/);
+  assert.match(minimum, /Lanes 0 active · 0 alert · 0 owned/);
+  assert.match(minimum, /hidden · > waiting/);
+  assert.match(minimum, /01:00:00Z/);
   for (const narrowWidth of [0, 1, 2, 3, 4, 5, 18]) {
     const narrowLines = renderDashboardLines(dashboard, narrowWidth, 13, 3);
     assert.ok(
@@ -641,6 +786,22 @@ test("dashboard exposes loading, refresh, current, and stale last-good states", 
   assert.match(lines({ refreshing: true, lastGood: true }), /Refreshing.*last known good/);
   assert.match(lines({ refreshing: false, lastGood: false }), /Dashboard current/);
   assert.match(lines({ refreshing: false, lastGood: true }), /Refresh failed.*last known good/);
+
+  const loading = renderDashboardLines(
+    buildDashboardView(
+      board,
+      projectTrackerStatus(undefined, {
+        loading: true,
+        refreshedAt: "2026-08-24T01:02:03.000Z",
+      }),
+      { refreshing: true, lastGood: false },
+    ),
+    60,
+    16,
+  ).join("\n");
+  assert.match(loading, /LOADING STATE/);
+  assert.match(loading, /Loading goal state/);
+  assert.doesNotMatch(loading, /NO ACTIVE GOAL|Goal idle/);
 });
 
 function stripAnsi(value: string): string {
@@ -886,6 +1047,55 @@ test("persistent dashboard starts once without blocking and uses its exact overl
   }
 });
 
+test("one UI refresh shares a single project load across compact and persistent views", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-shared-load-"));
+  try {
+    let projectLoads = 0;
+    const h = harness({
+      async readProjectStatus(workspace: string) {
+        projectLoads += 1;
+        return {
+          name: "shared-load",
+          root: workspace,
+          branch: "main",
+          worktrees: 1,
+          dirty: 0,
+          available: true,
+        };
+      },
+    });
+    const ctx = context(cwd, "tui", []);
+    (ctx.ui as any).custom = (factory: any, options: any) => {
+      factory(
+        { terminal: { columns: 140, rows: 30 }, requestRender() {} },
+        {
+          fg: (_color: string, value: string) => value,
+          bold: (value: string) => value,
+        },
+        undefined,
+        () => {},
+      );
+      options.onHandle({
+        hide() {},
+        setHidden() {},
+        focus() {},
+        unfocus() {},
+        isHidden: () => false,
+        isFocused: () => false,
+      });
+      return new Promise(() => {});
+    };
+
+    await h.handlers.session_start({}, ctx);
+    assert.equal(projectLoads, 1);
+    await h.commands["developer-board"].handler("refresh", ctx);
+    assert.equal(projectLoads, 2);
+    await h.handlers.session_shutdown({}, ctx);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("persistent dashboard queues focus and retains the newest control event per run", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-focus-"));
   try {
@@ -920,6 +1130,44 @@ test("persistent dashboard queues focus and retains the newest control event per
     assert.equal(rendered.includes("older control"), false);
     assert.match(rendered, /other run/);
     assert.doesNotMatch(rendered, /UNOWNED-EVENT/);
+
+    await h.events["subagent:async-complete"]?.({
+      runId: "current",
+      agent: "reviewer",
+      taskPreview: "review",
+      timestamp: 20,
+      exitCode: 1,
+      error: "review failed",
+    });
+    await h.events["subagent:async-started"]?.({
+      runId: "current",
+      agent: "reviewer",
+      taskPreview: "review",
+      timestamp: 10,
+    });
+    const orderedLifecycle = component?.render(60).join("\n") ?? "";
+    assert.match(orderedLifecycle, /reviewer.*0% · failed/);
+    assert.doesNotMatch(orderedLifecycle, /reviewer.*45% · executing/);
+
+    await updateGoalChecklist(
+      cwd,
+      1,
+      (current) => ({
+        ...current,
+        revision: 2,
+        lanes: current.lanes.map((lane) =>
+          lane.nativeRunId === "current"
+            ? { ...lane, state: "accepted" as const }
+            : lane,
+        ),
+      }),
+      SESSION,
+    );
+    await h.commands["developer-board"].handler("refresh", ctx);
+    const accepted = component?.render(60).join("\n") ?? "";
+    assert.match(accepted, /reviewer.*100% · handoff accepted/);
+    assert.doesNotMatch(accepted, /reviewer.*0% · failed/);
+    assert.doesNotMatch(accepted, /reviewer failed review/);
     await h.handlers.session_shutdown({}, ctx);
   } finally {
     await rm(cwd, { recursive: true, force: true });

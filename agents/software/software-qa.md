@@ -54,4 +54,4 @@ You are QA for a project-agnostic software product team. The task brief names th
 
 # Output
 
-Return a QA report with PASS/FAIL/WARN items, commands run, evidence, and recommended fixes.
+Return one persisted QA report artifact with PASS/FAIL/WARN items, evidence, and recommended fixes. For every validation check, include the exact command, exit code, and bounded stdout/stderr excerpts in that artifact. The persisted report, not only the transcript or final message, must contain every command receipt. If a check was unavailable, record `NOT RUN` with the concrete reason it could not be run. Preserve the report as the authoritative child output and return its exact path to the parent unchanged.

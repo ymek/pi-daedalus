@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type {
   ExtensionAPI,
@@ -84,7 +84,12 @@ export type GoalBoardProjection = {
   checklist: GoalChecklist;
 };
 
-export type TrackerState = "available" | "no-goal" | "unavailable" | "blocked";
+export type TrackerState =
+  | "loading"
+  | "available"
+  | "no-goal"
+  | "unavailable"
+  | "blocked";
 
 export type TrackerStatusView = {
   state: TrackerState;
@@ -101,6 +106,7 @@ export type TrackerStatusView = {
     acceptedTerminal: number;
     items: Array<{
       taskId: string;
+      runId?: string;
       agent: string;
       state: string;
       attempt: number;
@@ -129,6 +135,7 @@ export type ProjectStatusView = {
 
 export type AgentProgressView = {
   taskId: string;
+  runId?: string;
   agent: string;
   state: string;
   percent: number;
@@ -159,6 +166,7 @@ export function projectTrackerStatus(
     refreshedAt?: string;
     unavailable?: boolean;
     ledgerBlocked?: boolean;
+    loading?: boolean;
   } = {},
 ): TrackerStatusView {
   const refreshedAt = options.refreshedAt ?? new Date().toISOString();
@@ -185,6 +193,8 @@ export function projectTrackerStatus(
     };
   if (options.unavailable)
     return { state: "unavailable", refreshedAt, ...empty };
+  if (options.loading)
+    return { state: "loading", refreshedAt, ...empty };
   if (!goal) return { state: "no-goal", refreshedAt, ...empty };
   const required = goal.checklist.items.filter(
     (item) => item.priority === "MUST",
@@ -217,6 +227,7 @@ export function projectTrackerStatus(
       ).length,
       items: goal.checklist.lanes.map((lane) => ({
         taskId: lane.taskId,
+        ...(lane.nativeRunId ? { runId: lane.nativeRunId } : {}),
         agent: lane.agent,
         state: lane.state,
         attempt: lane.attempt,
@@ -322,22 +333,49 @@ export function projectAgentProgress(
   });
 }
 
-export function readProjectStatus(workspace: string): ProjectStatusView {
-  const run = (...args: string[]) =>
-    execFileSync("git", args, {
-      cwd: workspace,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 2_000,
-      maxBuffer: 2 * 1024 * 1024,
-    }).trim();
+export type ProjectCommandRunner = (
+  args: readonly string[],
+) => Promise<string>;
+
+function runGitProjectCommand(
+  workspace: string,
+  args: readonly string[],
+): Promise<string> {
+  return new Promise((resolveCommand, rejectCommand) => {
+    execFile(
+      "git",
+      [...args],
+      {
+        cwd: workspace,
+        encoding: "utf8",
+        timeout: 2_000,
+        maxBuffer: 2 * 1024 * 1024,
+      },
+      (error, stdout) => {
+        if (error) rejectCommand(error);
+        else resolveCommand(stdout.trim());
+      },
+    );
+  });
+}
+
+export async function readProjectStatus(
+  workspace: string,
+  commandRunner: ProjectCommandRunner = (args) =>
+    runGitProjectCommand(workspace, args),
+): Promise<ProjectStatusView> {
   try {
-    const root = run("rev-parse", "--show-toplevel");
-    const branch = run("branch", "--show-current") || "detached";
-    const worktrees = run("worktree", "list", "--porcelain")
+    const [root, currentBranch, worktreeOutput, dirtyOutput] =
+      await Promise.all([
+        commandRunner(["rev-parse", "--show-toplevel"]),
+        commandRunner(["branch", "--show-current"]),
+        commandRunner(["worktree", "list", "--porcelain"]),
+        commandRunner(["status", "--porcelain", "--untracked-files=normal"]),
+      ]);
+    const branch = currentBranch || "detached";
+    const worktrees = worktreeOutput
       .split(/\r?\n/)
       .filter((line) => line.startsWith("worktree ")).length;
-    const dirtyOutput = run("status", "--porcelain", "--untracked-files=normal");
     return {
       name: basename(root),
       root,
@@ -589,6 +627,7 @@ function boundBoardLines(
   lines: string[],
   width: number,
   maxRows: number,
+  selectedLine?: number,
 ): string[] {
   const limit = Number.isFinite(maxRows)
     ? Math.max(0, Math.floor(maxRows))
@@ -598,13 +637,39 @@ function boundBoardLines(
   if (limit === 1) return lines.slice(0, 1);
   const footer = lines.at(-1) ?? "";
   if (limit === 2) return [lines[0] ?? "", footer];
-  const kept = lines.slice(0, limit - 2);
-  const hidden = Math.max(1, lines.length - kept.length - 1);
-  return [
-    ...kept,
-    centerBoardLine(`… ${hidden} more rows`, width),
-    footer,
-  ];
+  if (limit <= 4 || selectedLine === undefined) {
+    const kept = lines.slice(0, limit - 2);
+    const hidden = Math.max(1, lines.length - kept.length - 1);
+    return [
+      ...kept,
+      centerBoardLine(`… ${hidden} more rows`, width),
+      footer,
+    ];
+  }
+
+  const header = lines.slice(0, 3);
+  const bodyStart = header.length;
+  const bodyEnd = lines.length - 1;
+  const bodySlots = Math.max(1, limit - header.length - 1);
+  const target = Math.max(
+    bodyStart,
+    Math.min(bodyEnd - 1, selectedLine),
+  );
+  let start = Math.max(
+    bodyStart,
+    target - Math.floor((bodySlots - 1) / 2),
+  );
+  start = Math.min(start, Math.max(bodyStart, bodyEnd - bodySlots));
+  const end = Math.min(bodyEnd, start + bodySlots);
+  const body = lines.slice(start, end);
+  if (start > bodyStart && body.length > 0 && start !== target)
+    body[0] = centerBoardLine(`… ${start - bodyStart} rows above`, width);
+  if (end < bodyEnd && body.length > 0 && end - 1 !== target)
+    body[body.length - 1] = centerBoardLine(
+      `… ${bodyEnd - end} rows below`,
+      width,
+    );
+  return [...header, ...body, footer].slice(0, limit);
 }
 
 export function renderDeveloperBoardLines(
@@ -624,6 +689,7 @@ export function renderDeveloperBoardLines(
       width,
     ),
   ];
+  let selectedLine: number | undefined;
   let lastGroup: BoardGroup | undefined;
   for (const [index, item] of view.items.entries()) {
     if (item.group !== lastGroup) {
@@ -648,6 +714,11 @@ export function renderDeveloperBoardLines(
       if (index === selected && item.blocker)
         lines.push(fit(`  ${safeBoardText(item.blocker)}`, width));
     }
+    if (index === selected)
+      selectedLine =
+        wide && width >= 80
+          ? lines.length - 1
+          : lines.length - 1 - (item.blocker ? 1 : 0);
   }
   if (view.items.length === 0)
     lines.push(
@@ -662,7 +733,7 @@ export function renderDeveloperBoardLines(
       width,
     ),
   );
-  return boundBoardLines(lines, width, maxRows);
+  return boundBoardLines(lines, width, maxRows, selectedLine);
 }
 
 export type DashboardPalette = {
@@ -778,12 +849,18 @@ function activityTone(
   return palette.text(line);
 }
 
+function refreshedTime(value: string): string {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "time unknown";
+  return `${new Date(timestamp).toISOString().slice(11, 19)}Z`;
+}
+
 /** Render one event-driven, full-height mission-control projection. */
 export function renderDashboardLines(
   view: DashboardView,
   width: number,
   height: number,
-  _selected = 0,
+  selected = 0,
   palette: DashboardPalette = plainDashboardPalette,
 ): string[] {
   const safeWidth = Number.isFinite(width)
@@ -811,7 +888,9 @@ export function renderDashboardLines(
       ? Math.floor((tracker.proof.proven / tracker.proof.total) * 100)
       : undefined);
   const missionState =
-    tracker.state === "blocked"
+    tracker.state === "loading"
+      ? "LOADING STATE"
+      : tracker.state === "blocked"
       ? tracker.blockedSource === "goal"
         ? "GOAL BLOCKED"
         : "STATE BLOCKED"
@@ -822,30 +901,54 @@ export function renderDashboardLines(
           : project?.available === false
             ? "NO REPOSITORY"
             : "MISSION ACTIVE";
-  const topRows = [
+  const refreshLabel = refreshedTime(tracker.refreshedAt);
+  const compactPanel = safeWidth < 60;
+  const coreRows = [
     palette.accent(
       `${pulse} ${project?.name ?? "Pi workspace"} · ${missionState}`,
     ),
-    project?.available
+    tracker.state === "loading" && !project
+      ? palette.muted("⎇ repository state loading…")
+      : project?.available
       ? palette.text(
           `⎇ ${project.branch} · ${project.worktrees} worktree${project.worktrees === 1 ? "" : "s"} · ${project.dirty} dirty`,
         )
       : palette.warning("⎇ repository unavailable"),
-    tracker.state === "no-goal"
-      ? palette.muted("Tasks no active goal · ledger work is not proof")
+    tracker.state === "loading"
+      ? palette.muted("Tasks loading · waiting for durable state")
+      : tracker.state === "no-goal"
+      ? palette.muted(
+          compactPanel
+            ? "Tasks no active goal · ledger ≠ proof"
+            : "Tasks no active goal · ledger work is not proof",
+        )
       : palette.success(
-          `Tasks ${progressBar(taskPercent ?? 0)} ${taskPercent ?? 0}% · ${tracker.proof.proven}/${tracker.proof.total} MUST`,
+          compactPanel
+            ? `Tasks ${taskPercent ?? 0}% · ${tracker.proof.proven}/${tracker.proof.total} MUST`
+            : `Tasks ${progressBar(taskPercent ?? 0)} ${taskPercent ?? 0}% · ${tracker.proof.proven}/${tracker.proof.total} MUST`,
         ),
     view.refreshing
       ? palette.warning(
           view.lastGood
-            ? "Refreshing · showing last known good state"
+            ? compactPanel
+              ? `Refreshing · last ${refreshLabel}`
+              : `Refreshing · showing last known good state · refreshed ${refreshLabel}`
             : "Loading dashboard state…",
         )
       : view.lastGood
-        ? palette.warning("Refresh failed · showing last known good state")
-        : palette.muted("Dashboard current"),
-    tracker.state === "available"
+        ? palette.warning(
+            compactPanel
+              ? `Refresh failed · last ${refreshLabel}`
+              : `Refresh failed · showing last known good state · refreshed ${refreshLabel}`,
+          )
+        : palette.muted(
+            compactPanel
+              ? `Current · ${refreshLabel}`
+              : `Dashboard current · refreshed ${refreshLabel}`,
+          ),
+    tracker.state === "loading"
+      ? palette.muted("Loading goal state…")
+      : tracker.state === "available"
       ? palette.text(
           `Goal ${tracker.status} › ${tracker.phase} · g${tracker.goalRevision ?? "?"}/s${tracker.sourceRevision ?? "?"}`,
         )
@@ -857,38 +960,88 @@ export function renderDashboardLines(
           ? palette.warning("Goal unavailable · state unreadable")
           : palette.muted("Goal idle · /develop <task>"),
     palette.text(
-      `Board ${view.board.items.length} tracked · ${view.board.ready} ready · ${view.board.attention} attention`,
+      compactPanel
+        ? `Board ${view.board.items.length} · ${view.board.ready} ready · ${view.board.attention} alert`
+        : `Board ${view.board.items.length} tracked · ${view.board.ready} ready · ${view.board.attention} attention`,
     ),
-    ...view.board.items.slice(0, 3).map((item) => {
-      const glyph = item.group === "Completed" ? "✓" : item.group === "Needs attention" ? "!" : "○";
-      const value = `${glyph} ${safeBoardText(item.title)} · ${safeBoardText(item.status)}`;
-      return item.group === "Completed"
-        ? palette.success(value)
-        : item.group === "Needs attention"
-          ? palette.warning(value)
-          : palette.text(value);
-    }),
     palette.text(
-      `Tracked queue ${view.queuedMessages?.steering ?? 0} steer · ${view.queuedMessages?.followUp ?? 0} follow-up · ⌃⇧↵ send`,
+      compactPanel
+        ? `Queue ${view.queuedMessages?.steering ?? 0} steer · ${view.queuedMessages?.followUp ?? 0} follow-up`
+        : `Tracked queue ${view.queuedMessages?.steering ?? 0} steer · ${view.queuedMessages?.followUp ?? 0} follow-up · ⌃⇧↵ send`,
     ),
-    tracker.state === "available"
-      ? palette.text(
-          `Quality round ${tracker.quality.reviewRound} · final-check ${tracker.quality.doubleCheckStarted ? "running" : "pending"}`,
-        )
-      : palette.muted("Quality inactive"),
-    ...tracker.lanes.items.map((lane) =>
-      palette.muted(
-        `↳ ${lane.agent || "unassigned"} owns ${lane.taskId}${lane.branch ? ` @ ${lane.branch}` : ""}`,
-      ),
+    tracker.state === "loading"
+      ? palette.muted("Quality loading · waiting for durable state")
+      : tracker.state === "no-goal" || tracker.state === "unavailable"
+        ? palette.muted(
+            `Quality inactive · round ${tracker.quality.reviewRound}`,
+          )
+        : palette.text(
+            compactPanel
+              ? `Quality r${tracker.quality.reviewRound} · final ${tracker.quality.doubleCheckStarted ? "running" : "pending"}`
+              : `Quality round ${tracker.quality.reviewRound} · final-check ${tracker.quality.doubleCheckStarted ? "running" : "pending"}`,
+          ),
+    palette.text(
+      compactPanel
+        ? `Lanes ${tracker.lanes.active} active · ${tracker.lanes.attention} alert · ${tracker.lanes.items.length} owned`
+        : `Lane ownership ${tracker.lanes.active} active · ${tracker.lanes.attention} attention · ${tracker.lanes.items.length} assigned`,
     ),
   ];
 
-  const topHeight = Math.max(
-    7,
-    Math.min(safeHeight - 6, Math.floor(safeHeight * 0.48)),
-  );
+  const boundedSelection =
+    view.board.items.length === 0
+      ? 0
+      : Math.max(0, Math.min(view.board.items.length - 1, selected));
+  const selectedItem = view.board.items[boundedSelection];
+  const orderedItems = selectedItem
+    ? [
+        selectedItem,
+        ...view.board.items.filter((_item, index) => index !== boundedSelection),
+      ]
+    : [];
+  const optionalRows: Array<{
+    text: string;
+    tone: "success" | "warning" | "muted" | "text";
+  }> = [
+    ...orderedItems.map((item, index) => ({
+      text: `${index === 0 ? ">" : item.group === "Completed" ? "✓" : item.group === "Needs attention" ? "!" : "○"} ${safeBoardText(item.title)} · ${safeBoardText(item.status)}`,
+      tone:
+        item.group === "Completed"
+          ? ("success" as const)
+          : item.group === "Needs attention"
+            ? ("warning" as const)
+            : ("text" as const),
+    })),
+    ...tracker.lanes.items.map((lane) => ({
+      text: `↳ ${lane.agent || "unassigned"} owns ${lane.taskId}${lane.branch ? ` @ ${lane.branch}` : ""}`,
+      tone: "muted" as const,
+    })),
+  ];
+
+  const topHeight =
+    safeHeight >= 20
+      ? Math.min(
+          safeHeight - 6,
+          Math.max(12, Math.floor(safeHeight * 0.54)),
+        )
+      : Math.max(
+          7,
+          Math.min(safeHeight - 6, Math.floor(safeHeight * 0.48)),
+        );
   const topBodySize = Math.max(1, topHeight - 2);
-  const topBody = topRows.slice(0, topBodySize);
+  const optionalSlots = Math.max(0, topBodySize - coreRows.length);
+  const visibleOptional = optionalRows.slice(0, optionalSlots);
+  const hiddenOptional = optionalRows.length - visibleOptional.length;
+  if (hiddenOptional > 0 && visibleOptional.length > 0) {
+    const last = visibleOptional.at(-1)!;
+    visibleOptional[visibleOptional.length - 1] = {
+      ...last,
+      text: `… ${hiddenOptional} hidden · ${last.text}`,
+    };
+  }
+  const topBody = [
+    ...coreRows,
+    ...visibleOptional.map((row) => palette[row.tone](row.text)),
+  ].slice(0, topBodySize);
   while (topBody.length < topBodySize) topBody.push("");
 
   const notificationCount = activity.filter((item) =>
@@ -971,11 +1124,24 @@ export function renderDashboardLines(
 }
 
 export function printableFilterInput(data: string): string | undefined {
-  const printable =
-    decodeKittyPrintable(data) ?? (data.length === 1 ? data : undefined);
-  return printable && printable >= " " && printable <= "~"
-    ? printable
-    : undefined;
+  const printable = decodeKittyPrintable(data) ?? data;
+  if (
+    !printable ||
+    /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(printable) ||
+    visibleWidth(printable) <= 0
+  )
+    return undefined;
+  return printable;
+}
+
+function removeLastFilterGrapheme(value: string): string {
+  const segments = [...new Intl.Segmenter(undefined, {
+    granularity: "grapheme",
+  }).segment(value)];
+  return segments
+    .slice(0, -1)
+    .map((entry) => entry.segment)
+    .join("");
 }
 
 export function filterBoardItems(
@@ -1001,13 +1167,16 @@ class DeveloperBoardComponent implements Component {
   private filtering = false;
   private filter = "";
   private readonly view: DeveloperBoardView;
+  private readonly getHeight: () => number;
   private readonly done: (value: "close" | "new" | "fleet" | "refresh") => void;
 
   constructor(
     view: DeveloperBoardView,
+    getHeight: () => number,
     done: (value: "close" | "new" | "fleet" | "refresh") => void,
   ) {
     this.view = view;
+    this.getHeight = getHeight;
     this.done = done;
   }
 
@@ -1017,11 +1186,18 @@ class DeveloperBoardComponent implements Component {
     const visible = filterBoardItems(this.view, this.filter);
     if (this.selected >= visible.items.length)
       this.selected = Math.max(0, visible.items.length - 1);
+    const maxRows = Number.isFinite(this.getHeight())
+      ? Math.max(1, Math.floor(this.getHeight()))
+      : MAX_FOCUSED_BOARD_ROWS;
+    const extraRows =
+      (this.filtering || this.filter ? 1 : 0) +
+      (this.details && visible.items[this.selected] ? 1 : 0);
     const lines = renderDeveloperBoardLines(
       visible,
       width,
       this.selected,
       boardLayout(width) === "right-side",
+      Math.max(1, maxRows - extraRows),
     );
     if (this.filtering || this.filter)
       lines.splice(
@@ -1040,7 +1216,7 @@ class DeveloperBoardComponent implements Component {
         ),
       );
     }
-    return boundBoardLines(lines, width, MAX_FOCUSED_BOARD_ROWS);
+    return boundBoardLines(lines, width, maxRows);
   }
 
   handleInput(data: string): void {
@@ -1050,7 +1226,7 @@ class DeveloperBoardComponent implements Component {
         this.filter = "";
       } else if (matchesKey(data, Key.enter)) this.filtering = false;
       else if (matchesKey(data, Key.backspace))
-        this.filter = this.filter.slice(0, -1);
+        this.filter = removeLastFilterGrapheme(this.filter);
       else {
         const printable = printableFilterInput(data);
         if (printable) this.filter += printable;
@@ -1091,7 +1267,10 @@ function emptyDashboardView(): DashboardView {
       ready: 0,
       items: [],
     },
-    projectTrackerStatus(undefined, { refreshedAt: generatedAt }),
+    projectTrackerStatus(undefined, {
+      refreshedAt: generatedAt,
+      loading: true,
+    }),
     { refreshing: true, lastGood: false },
   );
 }
@@ -1221,8 +1400,26 @@ function nativeEventTimestamp(value: unknown): number {
   return Date.now();
 }
 
+type NativeAgentProgress = AgentProgressView & {
+  eventTimestamp: number;
+  lifecycleRank: number;
+};
+
+function nativeLifecycleRank(state: string): number {
+  if (state === "failed" || state === "terminal") return 3;
+  if (state === "attention") return 2;
+  return 1;
+}
+
+function terminalAgentState(state: string): boolean {
+  return state === "accepted" || state === "failed" || state === "terminal";
+}
+
 /** One session-owned, non-capturing overlay. It owns no canonical state. */
 class PersistentDashboardRuntime {
+  private readonly loadDashboardView: (
+    ctx: ExtensionContext,
+  ) => Promise<DashboardView>;
   private generation = 0;
   private currentSession = "";
   private ctx: ExtensionContext | undefined;
@@ -1232,13 +1429,21 @@ class PersistentDashboardRuntime {
   private baseView = emptyDashboardView();
   private view = this.baseView;
   private lastGood: DashboardView | undefined;
-  private refreshInFlight: Promise<void> | undefined;
+  private refreshInFlight: Promise<DashboardView | undefined> | undefined;
   private refreshQueued = false;
   private frame = 0;
-  private readonly transientAgents = new Map<string, AgentProgressView>();
+  private readonly transientAgents = new Map<string, NativeAgentProgress>();
   private transientActivity: OrchestrationActivity[] = [];
   private requestRender: (() => void) | undefined;
   private focusRequested = false;
+
+  constructor(
+    loadDashboardView: (
+      ctx: ExtensionContext,
+    ) => Promise<DashboardView> = loadDashboard,
+  ) {
+    this.loadDashboardView = loadDashboardView;
+  }
 
   context(): ExtensionContext | undefined {
     return this.ctx;
@@ -1354,10 +1559,28 @@ class PersistentDashboardRuntime {
 
   private withTransient(view: DashboardView): DashboardView {
     const agents = new Map<string, AgentProgressView>();
-    for (const agent of view.agents ?? [])
-      agents.set(`${agent.agent}\u0000${agent.taskId}`, agent);
-    for (const agent of this.transientAgents.values())
-      agents.set(`${agent.agent}\u0000${agent.taskId}`, agent);
+    const canonicalByRun = new Map<string, AgentProgressView>();
+    const retiredRunIds = new Set<string>();
+    for (const agent of view.agents ?? []) {
+      const key = agent.runId
+        ? `run\u0000${agent.runId}`
+        : `task\u0000${agent.agent}\u0000${agent.taskId}`;
+      agents.set(key, agent);
+      if (agent.runId) canonicalByRun.set(agent.runId, agent);
+    }
+    for (const [runId, agent] of this.transientAgents) {
+      const canonical = canonicalByRun.get(runId);
+      if (canonical && terminalAgentState(canonical.state)) {
+        this.transientAgents.delete(runId);
+        retiredRunIds.add(runId);
+        continue;
+      }
+      agents.set(`run\u0000${runId}`, agent);
+    }
+    if (retiredRunIds.size > 0)
+      this.transientActivity = this.transientActivity.filter(
+        (item) => !item.runId || !retiredRunIds.has(item.runId),
+      );
     const activity = retainOrchestrationActivities(
       [...(view.activity ?? []), ...this.transientActivity].filter(
         (item, index, all) =>
@@ -1397,19 +1620,35 @@ class PersistentDashboardRuntime {
     const failureClass = failed ? "native-failure" : undefined;
     const progress = agentLifecycleProgress(state, failureClass);
     const identities = runIds.length ? runIds : [`native-${randomUUID()}`];
+    const timestamp = nativeEventTimestamp(value);
+    const lifecycleRank = nativeLifecycleRank(state);
+    let acceptedRunId: string | undefined;
     for (const [index, runId] of identities.entries()) {
       const previous = this.transientAgents.get(runId);
+      if (
+        previous &&
+        (terminalAgentState(previous.state) ||
+          timestamp < previous.eventTimestamp ||
+          (timestamp === previous.eventTimestamp &&
+            lifecycleRank <= previous.lifecycleRank))
+      )
+        continue;
       this.transientAgents.set(runId, {
         taskId: tasks[index] ?? tasks[0] ?? previous?.taskId ?? runId,
+        runId,
         agent: agents[index] ?? agents[0] ?? previous?.agent ?? "subagent",
         state,
         percent: progress.percent,
         progressLabel: progress.label,
         attempt: 1,
         retryCap: 1,
+        eventTimestamp: timestamp,
+        lifecycleRank,
         ...(failureClass ? { failureClass } : {}),
       });
+      acceptedRunId ??= runId;
     }
+    if (!acceptedRunId) return;
     if (this.transientAgents.size > 12) {
       const retained = [...this.transientAgents.entries()]
         .map(([key, agent], index) => ({ key, agent, index }))
@@ -1435,10 +1674,9 @@ class PersistentDashboardRuntime {
             ? `${agent} failed ${task}: ${nativeEventMessage(value)}`
             : `${agent} completed ${task} and returned a handoff`
           : `${agent} → orchestrator: ${nativeEventMessage(value)}`;
-    const timestamp = nativeEventTimestamp(value);
     const activity: OrchestrationActivity = {
       version: 1,
-      id: `native:${kind}:${runIds[0] ?? randomUUID()}:${timestamp}`,
+      id: `native:${kind}:${acceptedRunId}:${timestamp}`,
       timestamp,
       kind:
         attention || failed
@@ -1456,7 +1694,7 @@ class PersistentDashboardRuntime {
       summary: safeBoardText(summary),
       ...(agents[0] ? { agent: safeBoardText(agents[0], 80) } : {}),
       ...(tasks[0] ? { taskId: safeBoardText(tasks[0], 100) } : {}),
-      ...(runIds[0] ? { runId: safeBoardText(runIds[0], 100) } : {}),
+      runId: safeBoardText(acceptedRunId, 100),
     };
     const priorControl =
       kind === "control"
@@ -1505,8 +1743,8 @@ class PersistentDashboardRuntime {
     this.requestRender?.();
   }
 
-  refresh(ctx = this.ctx): Promise<void> {
-    if (!ctx || ctx !== this.ctx) return Promise.resolve();
+  refresh(ctx = this.ctx): Promise<DashboardView | undefined> {
+    if (!ctx || ctx !== this.ctx) return Promise.resolve(undefined);
     if (this.refreshInFlight) {
       this.refreshQueued = true;
       return this.refreshInFlight;
@@ -1528,8 +1766,9 @@ class PersistentDashboardRuntime {
     this.requestRender?.();
     const work = (async () => {
       try {
-        const loaded = await loadDashboard(ctx);
-        if (generation !== this.generation || ctx !== this.ctx) return;
+        const loaded = await this.loadDashboardView(ctx);
+        if (generation !== this.generation || ctx !== this.ctx)
+          return undefined;
         const next = {
           ...loaded,
           frame: this.frame,
@@ -1540,9 +1779,12 @@ class PersistentDashboardRuntime {
         this.view = this.withTransient(next);
         this.lastGood = next;
         this.requestRender?.();
+        return next;
       } catch {
-        if (generation !== this.generation || ctx !== this.ctx) return;
+        if (generation !== this.generation || ctx !== this.ctx)
+          return undefined;
         this.block();
+        return this.baseView;
       } finally {
         if (generation === this.generation) {
           this.refreshInFlight = undefined;
@@ -1641,7 +1883,10 @@ function isMissingGoal(error: unknown): boolean {
   );
 }
 
-async function loadDashboard(ctx: ExtensionContext): Promise<DashboardView> {
+async function loadDashboard(
+  ctx: ExtensionContext,
+  readProject: typeof readProjectStatus = readProjectStatus,
+): Promise<DashboardView> {
   const currentSession = sessionId(ctx);
   const workspace = workspaceFor(ctx);
   let goal: GoalBoardProjection | undefined;
@@ -1694,7 +1939,7 @@ async function loadDashboard(ctx: ExtensionContext): Promise<DashboardView> {
       !["acknowledged", "handled", "cancelled"].includes(item.status),
   );
   return buildDashboardView(board, tracker, {
-    project: readProjectStatus(workspace),
+    project: await readProject(workspace),
     agents: projectAgentProgress(tracker),
     activity,
     queuedMessages: {
@@ -1704,14 +1949,10 @@ async function loadDashboard(ctx: ExtensionContext): Promise<DashboardView> {
   });
 }
 
-async function loadView(ctx: ExtensionContext): Promise<DeveloperBoardView> {
-  return (await loadDashboard(ctx)).board;
-}
-
-async function refreshCompactUi(
+function applyCompactUi(
   ctx: ExtensionContext,
-): Promise<DeveloperBoardView> {
-  const view = await loadView(ctx);
+  view: DeveloperBoardView,
+): DeveloperBoardView {
   const percent =
     view.progress.percent === undefined
       ? "planning"
@@ -1735,6 +1976,12 @@ async function refreshCompactUi(
     { placement: "belowEditor" },
   );
   return view;
+}
+
+async function refreshCompactUi(
+  ctx: ExtensionContext,
+): Promise<DeveloperBoardView> {
+  return applyCompactUi(ctx, (await loadDashboard(ctx)).board);
 }
 
 async function createMessageInteractively(
@@ -1813,11 +2060,13 @@ function presentBoardText(
 async function openBoard(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-  afterMutation: () => Promise<void> = async () => {},
+  afterMutation: () => Promise<DeveloperBoardView | undefined> = async () =>
+    undefined,
   sessionDeliveryAllowed: () => boolean = () => false,
   mutationAllowed: () => boolean = () => true,
+  initialView?: DeveloperBoardView,
 ): Promise<void> {
-  let view = await refreshCompactUi(ctx);
+  let view = initialView ?? (await refreshCompactUi(ctx));
   if (!mutationAllowed()) return;
   const terminalWidth = process.stdout.columns ?? 80;
   const layout = boardLayout(terminalWidth);
@@ -1836,7 +2085,11 @@ async function openBoard(
     const action = await ctx.ui.custom<"close" | "new" | "fleet" | "refresh">(
       (tui, _theme, _keybindings, done) => {
         currentTerminalWidth = () => tui.terminal.columns;
-        const component = new DeveloperBoardComponent(view, done);
+        const component = new DeveloperBoardComponent(
+          view,
+          () => Math.max(1, Math.floor(tui.terminal.rows * 0.9)),
+          done,
+        );
         return {
           render: (width) => component.render(width),
           handleInput: (data) => {
@@ -1857,20 +2110,22 @@ async function openBoard(
       ctx.ui.setEditorText("/subagents-fleet");
       return;
     }
+    let refreshed: DeveloperBoardView | undefined;
     if (action === "new") {
       await createMessageInteractively(ctx, mutationAllowed);
       if (!mutationAllowed())
         throw new Error("The Developer Board session has already shut down.");
-      await afterMutation();
+      refreshed = await afterMutation();
       if (!mutationAllowed()) return;
-    }
-    view = await refreshCompactUi(ctx);
+    } else if (action === "refresh") refreshed = await afterMutation();
+    view = refreshed ?? (await refreshCompactUi(ctx));
     if (!mutationAllowed()) return;
   }
 }
 
 type DeveloperBoardDependencies = {
   readGoalChecklist?: typeof readGoalChecklist;
+  readProjectStatus?: typeof readProjectStatus;
 };
 
 export default function developerBoardExtension(
@@ -1879,6 +2134,9 @@ export default function developerBoardExtension(
 ): void {
   const dashboards = new Map<string, PersistentDashboardRuntime>();
   const readChecklist = dependencies.readGoalChecklist ?? readGoalChecklist;
+  const readProject = dependencies.readProjectStatus ?? readProjectStatus;
+  const loadCurrentDashboard = (ctx: ExtensionContext) =>
+    loadDashboard(ctx, readProject);
   const liveLeases = new Map<string, Readonly<{ capability: object }>>();
 
   const leaseFor = (ctx: ExtensionContext, activate = false) => {
@@ -1919,7 +2177,7 @@ export default function developerBoardExtension(
       dashboard.shutdown();
       dashboards.delete(candidate);
     }
-    const created = new PersistentDashboardRuntime();
+    const created = new PersistentDashboardRuntime(loadCurrentDashboard);
     dashboards.set(key, created);
     return created;
   };
@@ -2178,13 +2436,16 @@ export default function developerBoardExtension(
   ): Promise<DeveloperBoardView> => {
     if (!mutationAllowed())
       throw new Error("The Developer Board session has already shut down.");
-    const view = await refreshCompactUi(ctx);
+    const dashboard = dashboardFor(ctx);
+    const loaded =
+      dashboard.context() === ctx
+        ? await dashboard.refresh(ctx)
+        : await loadCurrentDashboard(ctx);
     if (!mutationAllowed())
       throw new Error("The Developer Board session has already shut down.");
-    await dashboardFor(ctx).refresh(ctx);
-    if (!mutationAllowed())
-      throw new Error("The Developer Board session has already shut down.");
-    return view;
+    if (!loaded)
+      throw new Error("The Developer Board refresh was retired before completion.");
+    return applyCompactUi(ctx, loaded.board);
   };
 
   pi.registerCommand("developer-board", {
@@ -2213,18 +2474,21 @@ export default function developerBoardExtension(
         );
         return;
       }
-      if (action === "open")
+      if (action === "open") {
+        const initialView = await refreshUi(ctx, lease.current);
+        if (!lease.current()) return;
         await openBoard(
           pi,
           ctx,
           async () => {
-            if (!lease.current()) return;
-            await dashboard.refresh(ctx);
+            if (!lease.current()) return undefined;
+            return refreshUi(ctx, lease.current);
           },
           lease.deliveryAllowed,
           lease.current,
+          initialView,
         );
-      else if (
+      } else if (
         ["show", "hide", "toggle", "focus", "refresh"].includes(action)
       ) {
         if (ctx.mode === "tui") {
@@ -2232,7 +2496,6 @@ export default function developerBoardExtension(
           else if (action === "hide") dashboard.hide();
           else if (action === "toggle") dashboard.toggle(ctx);
           else if (action === "focus") dashboard.focus(ctx);
-          else await dashboard.refresh(ctx);
           await refreshUi(ctx, lease.current);
           if (!lease.current()) return;
           ctx.ui.notify(`Persistent dashboard ${action}.`, "info");

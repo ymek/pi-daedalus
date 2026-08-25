@@ -1333,6 +1333,27 @@ test("a foreign session does not receive another session's active goal prompt", 
   );
 });
 
+test("active goal prompt preserves the exact authoritative child artifact", async () => {
+  await withState(
+    activeState({ conversationId: "/tmp/owner.jsonl" }),
+    async (cwd) => {
+      const h = harness();
+      const result = (await h.handlers.before_agent_start(
+        { systemPrompt: "base system prompt" },
+        context(cwd, [], "/tmp/owner.jsonl"),
+      )) as { systemPrompt: string };
+      assert.match(
+        result.systemPrompt,
+        /supply that exact path directly to goal_gate/i,
+      );
+      assert.match(
+        result.systemPrompt,
+        /never copy, rewrite, or summarize child evidence/i,
+      );
+    },
+  );
+});
+
 test("foreign sessions cannot advance another session's goal gate", async () => {
   await withState(
     activeState({ conversationId: "/tmp/owner.jsonl" }),
