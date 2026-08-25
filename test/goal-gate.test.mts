@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { readFileSync, realpathSync } from "node:fs";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
@@ -25,8 +35,10 @@ import {
   appendGoalTasks,
   artifactDigest,
   goalChecklistPath,
+  materializeGoalArtifact,
   readGoalChecklist,
   readGoalSnapshot,
+  readStableRegularFile,
   updateGoalChecklist,
   updateGoalFields,
   writeNewGoal,
@@ -94,6 +106,8 @@ function ctx(
   nativeReceipts = true,
   receiptSession = GOAL_SESSION,
   receiptGoalId?: string,
+  entriesOverride?: unknown[],
+  currentSession = GOAL_SESSION,
 ) {
   const completedRuns = [
     "run-domain",
@@ -107,7 +121,7 @@ function ctx(
     isIdle: () => true,
     sessionManager: {
       getEntries: () =>
-        nativeReceipts
+        entriesOverride ?? (nativeReceipts
           ? [
               {
                 type: "custom",
@@ -121,9 +135,9 @@ function ctx(
                 },
               },
             ]
-          : [],
+          : []),
       getLeafId: () => "leaf",
-      getSessionFile: () => GOAL_SESSION,
+      getSessionFile: () => currentSession,
       getSessionId: () => "goal-gate-session",
     },
     ui: { notify() {}, setStatus() {} },
@@ -308,6 +322,399 @@ test("research gate derives revision and materializes supplied inline evidence",
     assert.match(artifacts[0]!, /^research-[0-9a-f]{64}\.md$/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+async function completedSubagentFixture(
+  cwd: string,
+  sessionRoot: string,
+  options: {
+    symlinkOutput?: boolean;
+    completed?: boolean;
+    largeChildSession?: boolean;
+  } = {},
+) {
+  const parentSession = join(sessionRoot, "parent.jsonl");
+  const outerRunId = "11111111-1111-4111-8111-111111111111";
+  const childRunId = "22222222-2222-4222-8222-222222222222";
+  const reviewer = "software-qa";
+  const artifactsRoot = join(sessionRoot, "subagent-artifacts");
+  const outputRoot = join(artifactsRoot, "outputs", outerRunId);
+  const outputPath = join(outputRoot, "right-panel-qa.md");
+  const siblingChildRunId = "33333333-3333-4333-8333-333333333333";
+  const siblingReviewer = "design-reviewer";
+  const siblingOutputPath = join(outputRoot, "sibling-review.md");
+  const transcriptPath = join(
+    artifactsRoot,
+    `${childRunId}_${reviewer}_0_transcript.jsonl`,
+  );
+  const childSession = join(
+    sessionRoot,
+    "parent",
+    childRunId,
+    "run-0",
+    "session.jsonl",
+  );
+  const siblingChildSession = join(
+    sessionRoot,
+    "parent",
+    siblingChildRunId,
+    "run-0",
+    "session.jsonl",
+  );
+  await mkdir(outputRoot, { recursive: true });
+  await mkdir(dirname(childSession), { recursive: true });
+  await mkdir(dirname(siblingChildSession), { recursive: true });
+  await writeFile(parentSession, "{}\n");
+  await writeFile(transcriptPath, "{}\n");
+  await writeFile(
+    childSession,
+    [
+      JSON.stringify({ type: "session", version: 3, cwd }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `**Output:**\nWrite your findings to exactly this path: ${outputPath}\nThis path is authoritative for this run.`,
+            },
+          ],
+        },
+      }),
+      "",
+    ].join("\n"),
+  );
+  if (options.largeChildSession)
+    await truncate(childSession, 65 * 1024 * 1024);
+  await writeFile(
+    siblingChildSession,
+    [
+      JSON.stringify({ type: "session", version: 3, cwd }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `**Output:**\nWrite your findings to exactly this path: ${siblingOutputPath}\nThis path is authoritative for this run.`,
+            },
+          ],
+        },
+      }),
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(artifactsRoot, `${childRunId}_${reviewer}_0_meta.json`),
+    `${JSON.stringify({
+      runId: childRunId,
+      agent: reviewer,
+      exitCode: options.completed === false ? 1 : 0,
+      acceptance: {
+        status: "attested",
+        evidenceStatus: "attested",
+      },
+      transcriptPath,
+    })}\n`,
+  );
+  await writeFile(
+    join(artifactsRoot, `${siblingChildRunId}_${siblingReviewer}_0_meta.json`),
+    `${JSON.stringify({
+      runId: siblingChildRunId,
+      agent: siblingReviewer,
+      exitCode: 0,
+      acceptance: {
+        status: "attested",
+        evidenceStatus: "attested",
+      },
+      transcriptPath,
+    })}\n`,
+  );
+  if (options.symlinkOutput) {
+    const outside = join(sessionRoot, "untrusted.md");
+    await writeFile(outside, "untrusted bytes");
+    await symlink(outside, outputPath);
+  } else {
+    await writeFile(outputPath, "authenticated child QA evidence");
+  }
+  await writeFile(siblingOutputPath, "different completed child evidence");
+  const state = options.completed === false ? "failed" : "completed";
+  return {
+    parentSession,
+    childRunId,
+    reviewer,
+    outputPath,
+    siblingOutputPath,
+    entries: [
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "subagent",
+          isError: false,
+          details: { mode: "workflow", runId: outerRunId },
+        },
+      },
+      {
+        type: "custom_message",
+        customType: "subagent-notify",
+        content: [
+          "Background task completed: **workflow**",
+          `Workflow run: ${outerRunId}`,
+          `Child runs: right-panel-qa=${childRunId} (${state}), sibling=${siblingChildRunId} (completed)`,
+        ].join("\n"),
+      },
+    ],
+  };
+}
+
+test("research gate imports output from a long completed child session and normalizes its gate kind", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-subagent-evidence-workspace-"));
+  const sessionRoot = await mkdtemp(join(tmpdir(), "goal-subagent-evidence-session-"));
+  try {
+    const fixture = await completedSubagentFixture(cwd, sessionRoot, {
+      largeChildSession: true,
+    });
+    await writeNewGoal(cwd, "Audit the right panel", fixture.parentSession);
+    const tool = harness().tools.goal_gate;
+    const goalCtx = ctx(
+      cwd,
+      false,
+      fixture.parentSession,
+      undefined,
+      fixture.entries,
+      fixture.parentSession,
+    );
+    await tool.execute(
+      "contract",
+      {
+        action: "contract_ready",
+        summary: "contract complete",
+        contract: {
+          condition: "The right-panel audit is evidence backed.",
+          verification: "Inspect the completed QA report.",
+          constraints: "Preserve source and session isolation.",
+          boundaries: "The current workspace and its child run are in scope.",
+          blockedStop: "Stop when child provenance cannot be authenticated.",
+        },
+      },
+      undefined,
+      undefined,
+      goalCtx,
+    );
+    const result = await tool.execute(
+      "research",
+      {
+        action: "research_ready",
+        summary: "completed child report supplied",
+        evidence: [
+          {
+            kind: "qa-report",
+            summary: "Read-only right-panel QA report",
+            artifact: fixture.outputPath,
+            reviewer: fixture.reviewer,
+            runId: fixture.childRunId,
+          },
+        ],
+      },
+      undefined,
+      undefined,
+      goalCtx,
+    );
+    assert.equal(result.details.phase, "plan");
+    const artifacts = await readdir(
+      join(dirname(goalStatePath(cwd, fixture.parentSession)), "artifacts"),
+    );
+    assert.equal(artifacts.length, 1);
+    assert.match(artifacts[0]!, /^research-[0-9a-f]{64}\.md$/);
+    assert.equal(
+      await readFile(
+        join(dirname(goalStatePath(cwd, fixture.parentSession)), "artifacts", artifacts[0]!),
+        "utf8",
+      ),
+      "authenticated child QA evidence",
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(sessionRoot, { recursive: true, force: true });
+  }
+});
+
+test("research gate rejects output from a different child in the same workflow", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-subagent-cross-child-workspace-"));
+  const sessionRoot = await mkdtemp(join(tmpdir(), "goal-subagent-cross-child-session-"));
+  try {
+    const fixture = await completedSubagentFixture(cwd, sessionRoot);
+    await writeNewGoal(cwd, "Reject cross-child substitution", fixture.parentSession);
+    const tool = harness().tools.goal_gate;
+    const goalCtx = ctx(
+      cwd,
+      false,
+      fixture.parentSession,
+      undefined,
+      fixture.entries,
+      fixture.parentSession,
+    );
+    await tool.execute(
+      "contract",
+      {
+        action: "contract_ready",
+        summary: "contract complete",
+        contract: {
+          condition: "Only the claimed child output is imported.",
+          verification: "Authenticate the exact runtime output contract.",
+          constraints: "Reject sibling output substitution.",
+          boundaries: "The claimed completed child only.",
+          blockedStop: "Stop when child-to-output binding is unavailable.",
+        },
+      },
+      undefined,
+      undefined,
+      goalCtx,
+    );
+    await assert.rejects(
+      tool.execute(
+        "research",
+        {
+          action: "research_ready",
+          summary: "wrong child output",
+          evidence: [
+            {
+              kind: "qa-report",
+              summary: "Sibling report claimed as primary review",
+              artifact: fixture.siblingOutputPath,
+              reviewer: fixture.reviewer,
+              runId: fixture.childRunId,
+            },
+          ],
+        },
+        undefined,
+        undefined,
+        goalCtx,
+      ),
+      /authoritative|claimed child|authenticated completed subagent/i,
+    );
+    assert.equal(
+      (await readGoalSnapshot(cwd, fixture.parentSession)).phase,
+      "research",
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(sessionRoot, { recursive: true, force: true });
+  }
+});
+
+test("authenticated external materialization copies the bytes captured during verification", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-stable-copy-workspace-"));
+  const externalRoot = await mkdtemp(join(tmpdir(), "goal-stable-copy-external-"));
+  const source = join(externalRoot, "report.md");
+  try {
+    await writeFile(source, "verified report bytes");
+    const captured = readStableRegularFile(source);
+    await writeFile(source, "replacement report bytes");
+    const materialized = await materializeGoalArtifact(
+      cwd,
+      GOAL_SESSION,
+      "research",
+      { artifact: source },
+      {
+        authenticatedExternal: {
+          root: realpathSync(externalRoot),
+          path: realpathSync(source),
+          bytes: captured,
+        },
+      },
+    );
+    assert.equal(
+      await readFile(join(cwd, materialized.artifact), "utf8"),
+      "verified report bytes",
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(externalRoot, { recursive: true, force: true });
+  }
+});
+
+test("research gate rejects failed, foreign, arbitrary, and symlinked external evidence", async () => {
+  for (const scenario of ["failed", "foreign", "arbitrary", "symlink"] as const) {
+    const cwd = await mkdtemp(join(tmpdir(), `goal-subagent-reject-${scenario}-`));
+    const sessionRoot = await mkdtemp(join(tmpdir(), `goal-subagent-session-${scenario}-`));
+    const foreignRoot = await mkdtemp(join(tmpdir(), `goal-subagent-foreign-${scenario}-`));
+    try {
+      const fixture = await completedSubagentFixture(cwd, sessionRoot, {
+        completed: scenario !== "failed",
+        symlinkOutput: scenario === "symlink",
+      });
+      const foreign = await completedSubagentFixture(cwd, foreignRoot);
+      await writeNewGoal(cwd, `Reject ${scenario} evidence`, fixture.parentSession);
+      const tool = harness().tools.goal_gate;
+      const goalCtx = ctx(
+        cwd,
+        false,
+        fixture.parentSession,
+        undefined,
+        fixture.entries,
+        fixture.parentSession,
+      );
+      await tool.execute(
+        "contract",
+        {
+          action: "contract_ready",
+          summary: "contract complete",
+          contract: {
+            condition: "Only authenticated evidence is imported.",
+            verification: "Reject invalid provenance.",
+            constraints: "Do not weaken path or session isolation.",
+            boundaries: "Only the current completed child is in scope.",
+            blockedStop: "Stop when provenance is invalid.",
+          },
+        },
+        undefined,
+        undefined,
+        goalCtx,
+      );
+      const arbitrary = join(sessionRoot, "arbitrary.md");
+      await writeFile(arbitrary, "arbitrary bytes");
+      const artifactPath =
+        scenario === "foreign"
+          ? foreign.outputPath
+          : scenario === "arbitrary"
+            ? arbitrary
+            : fixture.outputPath;
+      await assert.rejects(
+        tool.execute(
+          "research",
+          {
+            action: "research_ready",
+            summary: `reject ${scenario}`,
+            evidence: [
+              {
+                kind: "qa-report",
+                summary: `${scenario} evidence`,
+                artifact: artifactPath,
+                reviewer: fixture.reviewer,
+                runId: fixture.childRunId,
+              },
+            ],
+          },
+          undefined,
+          undefined,
+          goalCtx,
+        ),
+        /authenticated completed subagent|non-symlink|current parent Pi session/i,
+      );
+      assert.equal(
+        (await readGoalSnapshot(cwd, fixture.parentSession)).phase,
+        "research",
+      );
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await rm(sessionRoot, { recursive: true, force: true });
+      await rm(foreignRoot, { recursive: true, force: true });
+    }
   }
 });
 

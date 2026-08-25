@@ -18,6 +18,7 @@ event_inputs:
     - { name: native_event, source: pi-subagents, payload_shape: run identity plus lifecycle data }
   internal_events:
     - { name: developer_state_changed, source: PI extensions, payload_shape: sessionId workspace source reason }
+    - { name: goal_workspace_bound, source: goal creation entry points, payload_shape: durable session identity live capability workspace goal identity }
 state_model:
   states: [idle, active, attention, validating, complete, failed]
   initial_state: idle
@@ -52,16 +53,38 @@ transitions:
     outputs: [own UI teardown]
     side_effects: [none]
     failure_paths: []
+  - id: T4
+    from_state: active
+    trigger_event: goal_workspace_bound
+    guard_conditions: [session-owned goal authenticates workspace and goal identity]
+    transformations: [cache by live capability and append durable binding to current session]
+    to_state: active
+    outputs: [goal and Conductor agree on workspace and status]
+    side_effects: [one current-session custom entry]
+    failure_paths:
+      - { failure: live cache missing later, handling: re-authenticate durable entry against goal state, resulting_state: active }
+  - id: T5
+    from_state: active
+    trigger_event: goal evidence references PI subagent output
+    guard_conditions: [completed child run belongs to current parent session and repository; source is canonical non-symlink under approved output root]
+    transformations: [read bytes, hash, content-address, atomically publish to current goal artifact directory]
+    to_state: active
+    outputs: [normalized research evidence]
+    side_effects: [session-owned immutable artifact write]
+    failure_paths:
+      - { failure: foreign or unprovenanced source, handling: reject without state change, resulting_state: active }
 actual_event_paths:
   - session_start -> scoped command/tool events -> current proof -> complete -> scoped shutdown
 all_possible_event_paths:
   - concurrent session starts and interleaved events remain independent
   - late native event is matched by durable run ownership or ignored
   - recoverable prerequisite repeats without terminal blocking
+  - Conductor-created goal restores its workspace after live-cache loss
+  - authenticated current-session PI child evidence imports while foreign evidence is rejected
 invariants:
   preconditions: [mutable state has a stable owner]
   postconditions: [only owner-scoped state changes]
-  must_never_happen: [one session clears another, stale source passes, arbitrary script-name denial]
+  must_never_happen: [one session clears another, stale source passes, arbitrary script-name denial, active goal reported idle due to ambient cwd, arbitrary external evidence imported]
 risk_review:
   user_behavior_breaks: [session switching and closing]
   production_traffic_breaks: [unbounded maps and event storms]

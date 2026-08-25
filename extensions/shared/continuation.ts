@@ -280,30 +280,37 @@ function authenticateGoalWorkspaceBinding(
 ): string {
   try {
     const workspace = realpathSync(resolve(data.workspace));
-    const root = realpathSync(
-      execFileSync("git", ["rev-parse", "--show-toplevel"], {
-        cwd: workspace,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim(),
-    );
-    if (workspace !== root)
+    let gitRoot: string | undefined;
+    try {
+      gitRoot = realpathSync(
+        execFileSync("git", ["rev-parse", "--show-toplevel"], {
+          cwd: workspace,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim(),
+      );
+    } catch {
+      // Session-scoped non-Git goals are valid and bind to their canonical cwd.
+    }
+    if (gitRoot && workspace !== gitRoot)
       throw new Error("binding is not the canonical Git root");
     const fields = parseGoalFrontmatter(
-      readFileSync(goalSessionStatePath(root, currentSession), "utf8"),
+      readFileSync(goalSessionStatePath(workspace, currentSession), "utf8"),
     );
+    const persistedGoalIdentity = goalIdentity(fields);
     if (
       data.sessionId !== currentSession ||
       !data.requestId ||
       fields.conversation_id !== currentSession ||
-      fields.creation_request_id !== data.requestId ||
+      (fields.creation_request_id !== data.requestId &&
+        persistedGoalIdentity !== data.requestId) ||
       !fields.workspace_root ||
-      realpathSync(resolve(fields.workspace_root)) !== root
+      realpathSync(resolve(fields.workspace_root)) !== workspace
     )
       throw new Error(
         "binding is not authenticated by the session-owned goal state",
       );
-    return root;
+    return workspace;
   } catch (error) {
     throw new Error(
       `The goal workspace binding is invalid or unavailable: ${String(error)}`,
@@ -348,10 +355,10 @@ export function completedNativeRunRecorded(
   return false;
 }
 
-export function goalWorkspaceBinding(
+export function goalWorkspaceBindingRecord(
   entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
   currentSession: string,
-): string | undefined {
+): GoalWorkspaceBindingRecord | undefined {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (entry.type !== "custom" || entry.customType !== "goal-workspace-binding")
@@ -364,18 +371,26 @@ export function goalWorkspaceBinding(
       data.workspace.trim() &&
       typeof data.requestId === "string"
     ) {
-      return authenticateGoalWorkspaceBinding(
-        {
-          version: 1,
-          sessionId: currentSession,
-          workspace: data.workspace,
-          requestId: data.requestId,
-        },
-        currentSession,
-      );
+      const record: GoalWorkspaceBindingRecord = {
+        version: 1,
+        sessionId: currentSession,
+        workspace: data.workspace,
+        requestId: data.requestId,
+      };
+      return {
+        ...record,
+        workspace: authenticateGoalWorkspaceBinding(record, currentSession),
+      };
     }
   }
   return undefined;
+}
+
+export function goalWorkspaceBinding(
+  entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
+  currentSession: string,
+): string | undefined {
+  return goalWorkspaceBindingRecord(entries, currentSession)?.workspace;
 }
 
 export function goalBelongsToSession(

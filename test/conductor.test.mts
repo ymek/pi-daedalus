@@ -163,6 +163,48 @@ test("Conductor selects a bounded task-specific tool surface", () => {
   assert.equal(implementation.includes("memory_search"), false);
 });
 
+test("Conductor reports an unavailable durable binding and refuses fallback mutation", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "conductor-invalid-binding-"));
+  try {
+    const h = harness();
+    const c = context(cwd);
+    c.ctx.sessionManager.getEntries = () => [
+      {
+        type: "custom",
+        customType: "goal-workspace-binding",
+        data: {
+          version: 1,
+          sessionId: CONDUCTOR_SESSION,
+          workspace: join(cwd, "missing-repository"),
+          requestId: "missing-goal",
+        },
+      },
+    ];
+    const status = (await h.tools.conductor.execute(
+      "invalid-binding-status",
+      { action: "status" },
+      undefined,
+      undefined,
+      c.ctx,
+    )) as { content: Array<{ text: string }> };
+    assert.match(status.content[0]?.text ?? "", /unavailable.*binding|binding.*unavailable/i);
+    await assert.doesNotReject(h.commands.conductor.handler("status", c.ctx));
+    assert.match(c.notices.at(-1) ?? "", /unavailable.*binding|binding.*unavailable/i);
+    await assert.rejects(
+      h.tools.conductor.execute(
+        "invalid-binding-route",
+        { action: "route", text: "Must not use the ambient directory" },
+        undefined,
+        undefined,
+        c.ctx,
+      ),
+      /unavailable.*binding|binding.*unavailable/i,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("two managers sharing a durable session keep independent native lanes through shutdown", async () => {
   const cwdA = await mkdtemp(join(tmpdir(), "conductor-manager-a-"));
   const cwdB = await mkdtemp(join(tmpdir(), "conductor-manager-b-"));

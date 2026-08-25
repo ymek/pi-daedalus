@@ -29,11 +29,13 @@ checklist:
   - { id: C8, title: Clean install is isolated from real global PI settings, required: true, evidence: [npm run test:clean-install] }
   - { id: C9, title: Existing dirty baseline is preserved exactly outside the repair delta, required: true, evidence: [baseline-to-final diff and target status] }
   - { id: C10, title: Full validation and generated checksums pass on final bytes, required: true, evidence: [aggregate command outputs] }
+  - { id: C11, title: Every goal entry point publishes and restores an authenticated workspace binding, required: true, evidence: [ambient-home Conductor-to-goal_gate integration and two-session isolation regression] }
+  - { id: C12, title: Current-session PI subagent evidence imports without manual copying while foreign and arbitrary external paths remain rejected, required: true, evidence: [provenance, content-addressing, foreign-session, and symlink regressions] }
 focused_analysis_pass:
   user_behavior_breaks: [session close, clear, pause, switch, retry, and concurrent native completion]
   production_traffic_breaks: [event bursts, map growth, setup contention, database shutdown]
   weird_data_breaks: [duplicate IDs, foreign events, malformed receipts, unavailable fingerprints]
-  concurrency_time_order_breaks: [late success after failure, shutdown during foreign run, interleaved project activation, stale rollback]
+  concurrency_time_order_breaks: [late success after failure, shutdown during foreign run, interleaved project activation, stale rollback, workspace cache loss between Conductor routing and later goal tools]
 acceptance_criteria:
   pass_when:
     - all_required_checks_pass: true
@@ -45,3 +47,12 @@ verification:
 result_schema:
   checklist_item: [id, status, evidence, notes]
   finding: [id, severity, file, line, impact, reproduction, fix, verification]
+result:
+  status: passed
+  required_checks: 12/12
+  unresolved_critical_findings: 0
+  evidence:
+    - 144/144 focused goal, gate, Conductor, controller, and cross-extension tests passed
+    - 314/314 root unit and integration tests passed
+    - packed clean-install validation passed
+    - two independent final remediation reviews found no remaining blocker

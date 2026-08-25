@@ -290,6 +290,130 @@ test("Conductor restores the latest persisted workspace binding after reload", a
   }
 });
 
+test("Conductor-routed goals keep independent same-turn workspaces across two live sessions", async () => {
+  const stamp = `${Date.now()}-routed-multi-session-binding`;
+  const goalModule = await import(
+    `../extensions/goal/index.ts?integration=${stamp}`
+  );
+  const conductorModule = await import(
+    `../extensions/conductor/index.ts?integration=${stamp}`
+  );
+  const workspaceA = await repository();
+  const workspaceB = await repository();
+  const outside = await mkdtemp(join(tmpdir(), "pi-routed-binding-outside-"));
+  const tools: Record<string, { execute: (...args: any[]) => unknown }> = {};
+  const events = eventBus();
+  const kickoffs: string[] = [];
+  const api = {
+    registerCommand() {},
+    registerShortcut() {},
+    registerTool(tool: { name: string; execute: (...args: any[]) => unknown }) {
+      tools[tool.name] = tool;
+    },
+    on() {},
+    appendEntry() {},
+    events,
+    getAllTools: () => Object.keys(tools).map((name) => ({ name })),
+    sendMessage() {},
+    sendUserMessage(message: string) {
+      kickoffs.push(message);
+    },
+    setSessionName() {},
+  };
+  goalModule.default(api as never);
+  conductorModule.default(api as never);
+  const makeContext = (cwd: string, label: string) => ({
+    cwd,
+    isIdle: () => true,
+    sessionManager: {
+      getEntries: () => [],
+      getSessionFile: () => `/tmp/pi-routed-${stamp}-${label}.jsonl`,
+      getSessionId: () => `routed-${label}`,
+      getLeafId: () => `routed-${label}-leaf`,
+    },
+    ui: {
+      notify() {},
+      setStatus() {},
+      setWidget() {},
+    },
+  });
+  const ctxA = makeContext(workspaceA, "a");
+  const ctxB = makeContext(workspaceB, "b");
+
+  try {
+    await tools.conductor.execute(
+      "route-a",
+      { action: "route", text: "Implement session A work" },
+      undefined,
+      undefined,
+      ctxA,
+    );
+    await tools.conductor.execute(
+      "route-b",
+      { action: "route", text: "Implement session B work" },
+      undefined,
+      undefined,
+      ctxB,
+    );
+    assert.equal(kickoffs.length, 2);
+    assert.match(kickoffs[0] ?? "", /\/goal started/);
+    assert.match(kickoffs[1] ?? "", /\/goal started/);
+
+    ctxA.cwd = outside;
+    ctxB.cwd = outside;
+    const contract = {
+      condition: "The routed session keeps its own goal.",
+      verification: "Read the session-owned goal state.",
+      constraints: "Do not cross session or workspace boundaries.",
+      boundaries: "Only the routed repository is in scope.",
+      blockedStop: "Stop if the durable binding cannot be authenticated.",
+    };
+    await tools.goal_gate.execute(
+      "gate-a",
+      { action: "contract_ready", summary: "A ready", contract },
+      undefined,
+      undefined,
+      ctxA,
+    );
+    await tools.goal_gate.execute(
+      "gate-b",
+      { action: "contract_ready", summary: "B ready", contract },
+      undefined,
+      undefined,
+      ctxB,
+    );
+
+    assert.equal(
+      (await readGoalSnapshot(workspaceA, ctxA.sessionManager.getSessionFile())).phase,
+      "research",
+    );
+    assert.equal(
+      (await readGoalSnapshot(workspaceB, ctxB.sessionManager.getSessionFile())).phase,
+      "research",
+    );
+    const statusA = (await tools.conductor.execute(
+      "status-a",
+      { action: "status" },
+      undefined,
+      undefined,
+      ctxA,
+    )) as { content: Array<{ text: string }> };
+    const statusB = (await tools.conductor.execute(
+      "status-b",
+      { action: "status" },
+      undefined,
+      undefined,
+      ctxB,
+    )) as { content: Array<{ text: string }> };
+    assert.match(statusA.content[0]?.text ?? "", /goal:research\/active/);
+    assert.match(statusB.content[0]?.text ?? "", /goal:research\/active/);
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+    await rm(workspaceA, { recursive: true, force: true });
+    await rm(workspaceB, { recursive: true, force: true });
+  }
+});
+
 test("active goal blocks a second controller and owns continuation", async () => {
   const goalModule = await import(
     `../extensions/goal/index.ts?integration=${Date.now()}-a`

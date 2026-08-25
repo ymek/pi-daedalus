@@ -19,6 +19,8 @@ flow_chart:
     - { id: N5, label: verify integrity and current source fingerprint, type: decision }
     - { id: N6, label: persist scoped state and refresh owning UI, type: output }
     - { id: N7, label: return retryable actionable status, type: output }
+    - { id: N8, label: publish or restore authenticated goal workspace binding, type: process }
+    - { id: N9, label: authenticate PI child run and import immutable evidence, type: process }
   edges:
     - { from: N1, to: N2, condition: always }
     - { from: N2, to: N3, condition: valid stable identity }
@@ -26,11 +28,17 @@ flow_chart:
     - { from: N4, to: N5, condition: proof or mutation boundary }
     - { from: N5, to: N6, condition: current and authorized }
     - { from: N5, to: N7, condition: recoverable stale or missing evidence }
+    - { from: N3, to: N8, condition: goal created or live binding cache absent }
+    - { from: N8, to: N4, condition: binding authenticated by session-owned goal state }
+    - { from: N4, to: N9, condition: evidence references PI subagent output }
+    - { from: N9, to: N5, condition: completed run belongs to current parent session and workspace }
 actual_events_by_step:
   - { step: 1, event: session_start, outcome: one scoped runtime is registered }
   - { step: 2, event: command or tool_call, outcome: only the initiating scope changes }
   - { step: 3, event: native lifecycle, outcome: durable run ownership selects recipients }
   - { step: 4, event: session_shutdown, outcome: only the departing scope is removed }
+  - { step: 5, event: goal created through command, tool, queue, or Conductor, outcome: one durable and same-turn workspace binding is published }
+  - { step: 6, event: research evidence references completed PI child output, outcome: authenticated bytes are copied into the owning goal artifact store }
 all_possible_events_by_step:
   - step: 1
     possible_events: [session_start, before_agent_start, input, tool_call, tool_result, agent_settled, session_shutdown, native_lifecycle]
@@ -44,6 +52,14 @@ failure_recovery_paths:
     detection: fenced lock owner
     retry_timeout_fallback: wait then read committed receipt
     terminal_outcome: explicit setup failure only when the owner fails
+  - failure: live workspace binding cache missing
+    detection: no entry for the current live-session capability
+    retry_timeout_fallback: restore the authenticated durable binding from the current session entries
+    terminal_outcome: actionable binding error only when durable state is absent or invalid
+  - failure: external evidence has no current-session child-run provenance
+    detection: source root, parent receipt, child metadata, session path, or workspace does not match
+    retry_timeout_fallback: reject without mutation and accept inline content or authenticated current-session output
+    terminal_outcome: none
 inputs_transformations_outputs_side_effects:
   inputs: [session identity, workspace, command, tool event, native event]
   transformations: [scope resolution, ownership matching, state transition, fingerprint comparison]

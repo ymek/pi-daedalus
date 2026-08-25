@@ -2,6 +2,8 @@
 
 ## Unreleased — package/runtime hardening
 
+- Persisted and restored one authenticated goal-workspace binding across `/goal`, `/develop`, queued promotion, `goal_start`, and Conductor routing; durable publication now precedes live broadcast, same-turn fences survive same-workspace binding, invalid bindings return explicit unavailable results, and concurrent sessions retain separate repositories and kickoffs.
+- Allowed completed native-child research reports to be imported directly from the current parent session's artifact store only when the claimed child's authoritative output contract names that exact file. Accepted bytes are captured through a stable no-follow read and copied into goal-local content-addressed storage; foreign, failed, sibling, arbitrary, symlinked, or racing sources remain rejected, and research labels are normalized without caller ceremony.
 - Made `/conductor <task>` the recommended orchestration command. It recommends a bounded task-specific tool/skill/native-agent plan, routes into the one canonical `/goal` state machine, supports queued promotion, and provides safe `clear`/`fleet` controls without hiding installed tools; `/develop`, `/goal`, `/engineer`, board, and native FleetView remain compatible authorities.
 - Removed repository-root goal state, adoption, migration code, obsolete tests, and stale live files; all goal control state and artifacts are session-scoped.
 - Added a validated `defaultWorkspace` fallback so engineering commands launched outside Git use the intended worktree instead of blocking on unrelated nested repositories.

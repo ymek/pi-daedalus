@@ -5,7 +5,7 @@
 - Spec type: runtime correctness and concurrency
 - Status: approved
 - Owner: Codex
-- Last updated: 2026-08-24
+- Last updated: 2026-08-25
 
 ## 2. Problem Statement
 
@@ -42,6 +42,9 @@ Non-goals:
 - REQ-010: Runtime-owned `.pi` state does not count as source change.
 - REQ-011: Bootstrap owns a fenced global transaction lock and cannot roll back a newer writer.
 - REQ-012: The package's clean-install test is independent of the developer's real global PI settings.
+- REQ-013: Every goal creation entry point publishes the same authenticated durable workspace binding, and later goal/Conductor calls restore it when their live cache is absent.
+- REQ-014: Evidence produced by a completed PI subagent owned by the current parent session and repository is copied directly into the goal's content-addressed artifact store; arbitrary external, foreign-session, and symlinked sources remain rejected.
+- REQ-015: `research_ready` treats a supplied report artifact as research evidence without requiring callers to know an internal kind literal.
 
 ## 5. Acceptance Criteria
 
@@ -52,6 +55,9 @@ Non-goals:
 - Given a project-declared test script, when a goal is active, then PI does not reject the command by name.
 - Given two setup callers, when their executions overlap, then only the current transaction may commit or roll back shared files.
 - Given two Hermes sessions on different projects, when awaited operations interleave, then prompts and writes retain the initiating project identity.
+- Given Conductor starts a goal from ambient home, when a later tool context resolves from another cwd or after cache loss, then `goal_gate` and Conductor resolve the original authenticated repository and agree on active status.
+- Given a completed current-session PI subagent writes its required report under the PI subagent output root, when `research_ready` receives that artifact and run identity, then the runtime authenticates provenance and imports immutable bytes without a manual workspace copy.
+- Given another session's run, an arbitrary outside file, or a symlink escape, when it is supplied as goal evidence, then ingestion rejects it without changing goal state.
 
 ## 6. Risks And Mitigations
 

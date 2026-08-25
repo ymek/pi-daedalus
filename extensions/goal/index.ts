@@ -11,7 +11,16 @@ import {
   readSync,
   realpathSync,
 } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -44,7 +53,10 @@ import {
   goalIdentity,
   goalRootPath,
   goalStatePath,
+  goalWorkspaceRoot,
   goalWorkspaceBinding,
+  goalWorkspaceBindingRecord,
+  type GoalWorkspaceBindingRecord,
   activateLiveSessionCapability,
   liveSessionCapability,
   liveSessionFence,
@@ -60,6 +72,8 @@ import {
   appendGoalTasks,
   artifactDigest,
   materializeGoalArtifact,
+  readStableRegularFile,
+  readStableRegularFilePrefix,
   completeGoalContract,
   contentAddressedArtifact,
   createOrReadGoal,
@@ -1168,10 +1182,11 @@ async function createCanonicalGoal(
       "A stable Pi session identity is required to create a goal.",
     );
 
+  const workspace = realpathSync(goalWorkspaceRoot(cwd));
   const terminal = new Set(["achieved", "cleared", "impossible"]);
   let existing: Awaited<ReturnType<typeof readGoalSnapshot>> | undefined;
   try {
-    existing = await readGoalSnapshot(cwd, currentSession);
+    existing = await readGoalSnapshot(workspace, currentSession);
   } catch (error) {
     if (!missingGoalState(error)) throw error;
     // No session-owned goal exists yet.
@@ -1193,9 +1208,9 @@ async function createCanonicalGoal(
       );
   }
 
-  return createOrReadGoal(cwd, value, currentSession, {
+  return createOrReadGoal(workspace, value, currentSession, {
     requestId: options.requestId,
-    workspaceRoot: cwd,
+    workspaceRoot: workspace,
     allowReplaceOwned: options.allowReplaceOwned,
   });
 }
@@ -1216,6 +1231,56 @@ function defaultGoalOperationFence(ctx: ExtensionContext): GoalOperationFence {
 function requireLiveGoalOperation(fence: GoalOperationFence): void {
   if (!fence.live())
     throw new Error("The goal session has shut down; its operation was cancelled.");
+}
+
+function createGoalWorkspaceBinding(
+  ctx: ExtensionContext,
+  snapshot: Awaited<ReturnType<typeof readGoalSnapshot>>,
+): GoalWorkspaceBindingRecord {
+  const currentSession = sessionId(ctx);
+  const requestId = goalIdentity(snapshot.fields);
+  if (!currentSession || !requestId || !snapshot.fields.workspace_root)
+    throw new Error(
+      "The created goal is missing its authenticated session/workspace identity.",
+    );
+  const workspace = realpathSync(resolve(snapshot.fields.workspace_root));
+  const record: GoalWorkspaceBindingRecord = {
+    version: 1,
+    sessionId: currentSession,
+    liveSessionId: liveSessionId(ctx),
+    liveSessionCapability: liveSessionCapability(ctx),
+    workspace,
+    requestId,
+  };
+  return record;
+}
+
+function appendGoalWorkspaceBinding(
+  pi: ExtensionAPI,
+  record: GoalWorkspaceBindingRecord,
+  fence: GoalOperationFence,
+): boolean {
+  requireLiveGoalOperation(fence);
+  if (fence.deliveryAllowed?.() === false) return false;
+  pi.appendEntry(GOAL_BINDING_ENTRY, {
+    version: 1,
+    sessionId: record.sessionId,
+    workspace: record.workspace,
+    requestId: record.requestId,
+    createdAt: new Date().toISOString(),
+  });
+  return true;
+}
+
+function persistAndPublishGoalWorkspaceBinding(
+  pi: ExtensionAPI,
+  record: GoalWorkspaceBindingRecord,
+  fence: GoalOperationFence,
+): boolean {
+  if (!appendGoalWorkspaceBinding(pi, record, fence)) return false;
+  requireLiveGoalOperation(fence);
+  pi.events?.emit?.(GOAL_WORKSPACE_BOUND_EVENT, record);
+  return true;
 }
 
 export async function runDevelopCommand(
@@ -1277,14 +1342,19 @@ export async function runDevelopCommand(
     ...queued.map((item) => `- [${item.id}] ${item.payload.summary}`),
   ].join("\n");
   let snapshot: Awaited<ReturnType<typeof readGoalSnapshot>> | undefined;
+  let created = false;
   try {
-    ({ snapshot } = await createCanonicalGoal(
+    ({ snapshot, created } = await createCanonicalGoal(
       ctx.cwd,
       directive,
       currentSession,
       { allowReplaceOwned: false },
     ));
     requireLiveGoalOperation(fence);
+    if (created) {
+      const binding = createGoalWorkspaceBinding(ctx, snapshot);
+      persistAndPublishGoalWorkspaceBinding(pi, binding, fence);
+    }
     retainCurrentGoalNativeReceipts(
       liveSessionId(ctx),
       goalIdentity(snapshot.fields),
@@ -1445,11 +1515,16 @@ export async function runGoalCommand(
     return;
   }
   let snapshot;
+  let created = false;
   try {
-    ({ snapshot } = await createCanonicalGoal(ctx.cwd, value, currentSession, {
+    ({ snapshot, created } = await createCanonicalGoal(ctx.cwd, value, currentSession, {
       allowReplaceOwned: false,
     }));
     requireLiveGoalOperation(fence);
+    if (created) {
+      const binding = createGoalWorkspaceBinding(ctx, snapshot);
+      persistAndPublishGoalWorkspaceBinding(pi, binding, fence);
+    }
     retainCurrentGoalNativeReceipts(
       liveSessionId(ctx),
       goalIdentity(snapshot.fields),
@@ -1648,18 +1723,360 @@ async function requireIndependentReview(
     );
 }
 
+type SessionEntryRecord = Record<string, unknown>;
+
+function objectRecord(value: unknown): SessionEntryRecord | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as SessionEntryRecord)
+    : undefined;
+}
+
+function sessionEntryMessage(entry: unknown): SessionEntryRecord | undefined {
+  return objectRecord(objectRecord(entry)?.message);
+}
+
+function sessionEntryText(entry: unknown): string {
+  const record = objectRecord(entry);
+  const message = sessionEntryMessage(entry);
+  const direct = typeof record?.content === "string" ? record.content : "";
+  const content = Array.isArray(message?.content) ? message.content : [];
+  return [
+    direct,
+    ...content.map((item) => {
+      const block = objectRecord(item);
+      return block?.type === "text" && typeof block.text === "string"
+        ? block.text
+        : "";
+    }),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function escapedPattern(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function completedSubagentRunBelongsToParent(
+  entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
+  outerRunId: string,
+  childRunId: string,
+  reviewer: string,
+): boolean {
+  let parentStartedRun = false;
+  let parentRecordedCompletion = false;
+  const childPattern = escapedPattern(childRunId);
+  const reviewerPattern = escapedPattern(reviewer);
+  for (const entry of entries) {
+    const record = objectRecord(entry);
+    const message = sessionEntryMessage(entry);
+    if (
+      record?.type === "message" &&
+      message?.role === "toolResult" &&
+      message.toolName === "subagent" &&
+      message.isError !== true
+    ) {
+      const details = objectRecord(message.details);
+      const results = Array.isArray(details?.results) ? details.results : [];
+      if (
+        details?.runId === outerRunId ||
+        results.some((value) => {
+          const result = objectRecord(value);
+          return result?.runId === outerRunId || result?.runId === childRunId;
+        })
+      )
+        parentStartedRun = true;
+      if (
+        results.some((value) => {
+          const result = objectRecord(value);
+          return (
+            result?.runId === childRunId &&
+            result.agent === reviewer &&
+            result.success === true &&
+            !["failed", "stopped", "detached"].includes(String(result.state))
+          );
+        })
+      )
+        parentRecordedCompletion = true;
+      const text = sessionEntryText(entry);
+      if (
+        text.includes(`Run: ${outerRunId}`) &&
+        /(?:^|\n)State: complete(?:\n|$)/.test(text) &&
+        new RegExp(`"runId"\\s*:\\s*"${childPattern}"`).test(text) &&
+        new RegExp(`"agent"\\s*:\\s*"${reviewerPattern}"`).test(text)
+      )
+        parentRecordedCompletion = true;
+    }
+    if (
+      record?.type === "custom_message" &&
+      record.customType === "subagent-notify"
+    ) {
+      const text = sessionEntryText(entry);
+      if (
+        text.includes(`Workflow run: ${outerRunId}`) &&
+        new RegExp(`(?:^|[=\\s,])${childPattern}\\s*\\(completed\\)`, "m").test(
+          text,
+        )
+      )
+        parentRecordedCompletion = true;
+    }
+  }
+  return parentStartedRun && parentRecordedCompletion;
+}
+
+function completedSubagentMetadata(
+  artifactsRoot: string,
+  childRunId: string,
+  reviewer: string,
+): SessionEntryRecord | undefined {
+  const safeReviewer = reviewer.replace(/[^\w.-]/g, "_");
+  const prefix = `${childRunId}_${safeReviewer}`;
+  const candidates = readdirSync(artifactsRoot).filter(
+    (name) =>
+      name === `${prefix}_meta.json` ||
+      (name.startsWith(`${prefix}_`) && /^\d+_meta\.json$/.test(name.slice(prefix.length + 1))),
+  );
+  for (const name of candidates) {
+    const path = join(artifactsRoot, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    try {
+      const metadata = objectRecord(
+        JSON.parse(readStableRegularFile(path).toString("utf8")),
+      );
+      const acceptance = objectRecord(metadata?.acceptance);
+      if (
+        metadata?.runId === childRunId &&
+        metadata.agent === reviewer &&
+        metadata.exitCode === 0 &&
+        acceptance?.status === "attested" &&
+        acceptance.evidenceStatus === "attested" &&
+        typeof metadata.transcriptPath === "string"
+      )
+        return metadata;
+    } catch {
+      // Keep scanning exact metadata candidates for this run and reviewer.
+    }
+  }
+  return undefined;
+}
+
+function authoritativeChildOutputPath(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  let outputPath: string | undefined;
+  for (let index = 0; index < lines.length - 1; index += 1) {
+    const match = lines[index]?.match(
+      /^Write\s+.+\s+exactly this path:\s*(.+)\s*$/,
+    );
+    if (
+      match?.[1] &&
+      lines[index + 1]?.trim() ===
+        "This path is authoritative for this run."
+    )
+      outputPath = match[1].trim();
+  }
+  return outputPath;
+}
+
+function childSessionAuthorizesArtifact(
+  parentSession: string,
+  childRunId: string,
+  workspace: string,
+  canonicalArtifact: string,
+): boolean {
+  const parentStem = basename(parentSession, extname(parentSession));
+  const childRoot = join(dirname(parentSession), parentStem, childRunId);
+  if (!existsSync(childRoot) || lstatSync(childRoot).isSymbolicLink()) return false;
+  const canonicalChildRoot = realpathSync(childRoot);
+  for (const entry of readdirSync(childRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^run-\d+$/.test(entry.name)) continue;
+    const sessionPath = join(childRoot, entry.name, "session.jsonl");
+    if (!existsSync(sessionPath)) continue;
+    const stat = lstatSync(sessionPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    const canonicalSession = realpathSync(sessionPath);
+    if (!canonicalSession.startsWith(`${canonicalChildRoot}${sep}`)) continue;
+    try {
+      const lines = readStableRegularFilePrefix(canonicalSession)
+        .toString("utf8")
+        .split(/\r?\n/)
+        .filter((line) => line.trim());
+      const header = objectRecord(JSON.parse(lines[0] ?? ""));
+      if (
+        typeof header?.cwd !== "string" ||
+        realpathSync(resolve(header.cwd)) !== workspace
+      )
+        continue;
+      let firstUserMessage: SessionEntryRecord | undefined;
+      for (const line of lines.slice(1)) {
+        let candidate: SessionEntryRecord | undefined;
+        try {
+          candidate = objectRecord(JSON.parse(line));
+        } catch {
+          continue;
+        }
+        if (sessionEntryMessage(candidate)?.role === "user") {
+          firstUserMessage = candidate;
+          break;
+        }
+      }
+      if (!firstUserMessage) continue;
+      const authorized = authoritativeChildOutputPath(
+        sessionEntryText(firstUserMessage),
+      );
+      if (
+        authorized &&
+        isAbsolute(authorized) &&
+        realpathSync(authorized) === canonicalArtifact
+      )
+        return true;
+    } catch {
+      // A stale or malformed child session cannot authenticate current evidence.
+    }
+  }
+  return false;
+}
+
+function invalidExternalArtifact(reason: string): never {
+  throw new Error(
+    `External artifact is not authenticated completed subagent output for the current parent Pi session: ${reason}`,
+  );
+}
+
+function authenticatedSubagentOutput(
+  ctx: ExtensionContext,
+  evidence: GoalEvidence,
+): Readonly<{ root: string; path: string; bytes: Buffer }> {
+  try {
+    if (!evidence.artifact || !evidence.runId || !evidence.reviewer)
+      return invalidExternalArtifact("reviewer and child runId are required");
+    if (
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(evidence.runId) ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(evidence.reviewer)
+    )
+      return invalidExternalArtifact("reviewer or child runId is malformed");
+
+    const currentSession = sessionId(ctx);
+    const parentPath = resolve(currentSession);
+    if (!existsSync(parentPath))
+      return invalidExternalArtifact("the current parent session file is unavailable");
+    const parentStat = lstatSync(parentPath);
+    if (parentStat.isSymbolicLink() || !parentStat.isFile())
+      return invalidExternalArtifact("the current parent session must be a non-symlink file");
+    const parentSession = realpathSync(parentPath);
+    const artifactsRootPath = join(dirname(parentSession), "subagent-artifacts");
+    if (!existsSync(artifactsRootPath))
+      return invalidExternalArtifact("the current parent has no artifact store");
+    const artifactsRoot = realpathSync(artifactsRootPath);
+
+    const suppliedPath = resolve(ctx.cwd, evidence.artifact);
+    if (!existsSync(suppliedPath))
+      return invalidExternalArtifact("the supplied output file is unavailable");
+    const suppliedStat = lstatSync(suppliedPath);
+    if (suppliedStat.isSymbolicLink() || !suppliedStat.isFile())
+      return invalidExternalArtifact("the supplied output must be a non-symlink file");
+    const canonicalArtifact = realpathSync(suppliedPath);
+    const artifactRelative = relative(artifactsRoot, canonicalArtifact);
+    const segments = artifactRelative.split(sep);
+    if (
+      artifactRelative.startsWith(`..${sep}`) ||
+      artifactRelative === ".." ||
+      segments[0] !== "outputs" ||
+      !segments[1] ||
+      segments.length < 3 ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(segments[1])
+    )
+      return invalidExternalArtifact(
+        "the supplied output is not in this parent session's run output directory",
+      );
+    const outerRunId = segments[1];
+    const outputRoot = realpathSync(join(artifactsRoot, "outputs", outerRunId));
+    if (
+      canonicalArtifact !== outputRoot &&
+      !canonicalArtifact.startsWith(`${outputRoot}${sep}`)
+    )
+      return invalidExternalArtifact("the supplied output escapes its run directory");
+
+    if (
+      !completedSubagentRunBelongsToParent(
+        ctx.sessionManager.getEntries(),
+        outerRunId,
+        evidence.runId,
+        evidence.reviewer,
+      )
+    )
+      return invalidExternalArtifact("the parent session has no matching completed child run");
+    const metadata = completedSubagentMetadata(
+      artifactsRoot,
+      evidence.runId,
+      evidence.reviewer,
+    );
+    if (!metadata)
+      return invalidExternalArtifact("successful attested child metadata is unavailable");
+    const transcriptPath = resolve(artifactsRoot, String(metadata.transcriptPath));
+    if (!existsSync(transcriptPath))
+      return invalidExternalArtifact("the child transcript is unavailable");
+    const transcriptStat = lstatSync(transcriptPath);
+    const canonicalTranscript = realpathSync(transcriptPath);
+    if (
+      transcriptStat.isSymbolicLink() ||
+      !transcriptStat.isFile() ||
+      (canonicalTranscript !== artifactsRoot &&
+        !canonicalTranscript.startsWith(`${artifactsRoot}${sep}`))
+    )
+      return invalidExternalArtifact("the child transcript is outside the parent artifact store");
+    const workspace = realpathSync(ctx.cwd);
+    if (
+      !childSessionAuthorizesArtifact(
+        parentSession,
+        evidence.runId,
+        workspace,
+        canonicalArtifact,
+      )
+    )
+      return invalidExternalArtifact(
+        "the claimed child session does not authorize this exact output path",
+      );
+    return {
+      root: outputRoot,
+      path: canonicalArtifact,
+      bytes: readStableRegularFile(canonicalArtifact),
+    };
+  } catch (error) {
+    if (/^Error: External artifact is not authenticated completed subagent output/.test(String(error)))
+      throw error;
+    return invalidExternalArtifact(String(error));
+  }
+}
+
 async function normalizeEvidenceArtifacts(
-  cwd: string,
-  currentSession: string,
+  ctx: ExtensionContext,
   action: GoalGateInput["action"],
   evidence: readonly GoalEvidence[],
 ): Promise<GoalEvidence[]> {
-  const inferredKind = action === "research_ready" ? "research" : undefined;
+  const cwd = ctx.cwd;
+  const currentSession = sessionId(ctx);
   return Promise.all(evidence.map(async (item) => {
     if (item.content === undefined && !item.artifact) return item;
-    const kind = item.kind ?? inferredKind;
+    const kind = action === "research_ready" ? "research" : item.kind;
     if (!kind) return item;
-    const materialized = await materializeGoalArtifact(cwd, currentSession, kind, item);
+    const workspace = realpathSync(cwd);
+    const suppliedPath = item.artifact ? resolve(cwd, item.artifact) : undefined;
+    let authenticatedExternal:
+      | Readonly<{ root: string; path: string; bytes: Buffer }>
+      | undefined;
+    if (suppliedPath && existsSync(suppliedPath)) {
+      const canonical = realpathSync(suppliedPath);
+      if (canonical !== workspace && !canonical.startsWith(`${workspace}${sep}`))
+        authenticatedExternal = authenticatedSubagentOutput(ctx, item);
+    }
+    const materialized = await materializeGoalArtifact(
+      cwd,
+      currentSession,
+      kind,
+      item,
+      { authenticatedExternal },
+    );
     if (item.digest && item.digest !== materialized.digest)
       throw new Error(`${kind} artifact is not immutable/content-addressed: supplied digest conflicts with bytes.`);
     return { ...item, kind, artifact: materialized.artifact, digest: materialized.digest };
@@ -1829,8 +2246,7 @@ async function applyGoalGate(
   snapshot = await requireFreshSourceProof(snapshot, ctx, input.action);
   const proofCommitCheck = freshSourceCommitCheck(snapshot, ctx, input.action);
   const evidence = await normalizeEvidenceArtifacts(
-    ctx.cwd,
-    sessionId(ctx),
+    ctx,
     input.action,
     input.evidence ?? [],
   );
@@ -2868,6 +3284,53 @@ export default function goalExtension(pi: ExtensionAPI): void {
       deliveryAllowed: leaseCurrent,
     };
   };
+  const recordGoalWorkspaceBinding = (value: unknown): void => {
+    if (!value || typeof value !== "object") return;
+    const record = value as Partial<GoalWorkspaceBindingRecord>;
+    if (
+      record.version !== 1 ||
+      typeof record.sessionId !== "string" ||
+      !record.sessionId ||
+      typeof record.liveSessionId !== "string" ||
+      !record.liveSessionId ||
+      typeof record.workspace !== "string" ||
+      !record.workspace ||
+      typeof record.requestId !== "string" ||
+      !record.requestId ||
+      !authenticatesLiveSessionCapability(
+        record.liveSessionId,
+        record.liveSessionCapability,
+      )
+    )
+      return;
+    const durableRecord: GoalWorkspaceBindingRecord = {
+      version: 1,
+      sessionId: record.sessionId,
+      workspace: record.workspace,
+      requestId: record.requestId,
+    };
+    let workspace: string | undefined;
+    try {
+      workspace = goalWorkspaceBinding(
+        [
+          {
+            type: "custom",
+            customType: GOAL_BINDING_ENTRY,
+            data: durableRecord,
+          },
+        ] as unknown as ReturnType<
+          ExtensionContext["sessionManager"]["getEntries"]
+        >,
+        record.sessionId,
+      );
+    } catch {
+      return;
+    }
+    if (!workspace) return;
+    workspaceBindings.set(record.liveSessionId, workspace);
+    workspaceBindingRequests.set(record.liveSessionId, record.requestId);
+  };
+  pi.events.on(GOAL_WORKSPACE_BOUND_EVENT, recordGoalWorkspaceBinding);
   pi.events.on(
     CONDUCTOR_NATIVE_RECEIPT_EVENT,
     recordLiveNativeReceipt,
@@ -2889,8 +3352,24 @@ export default function goalExtension(pi: ExtensionAPI): void {
     return result;
   };
 
+  const restoreWorkspaceBinding = (
+    ctx: ExtensionContext,
+  ): string | undefined => {
+    const currentLiveSession = liveSessionId(ctx);
+    const cached = workspaceBindings.get(currentLiveSession);
+    if (cached) return cached;
+    const record = goalWorkspaceBindingRecord(
+      ctx.sessionManager.getEntries(),
+      sessionId(ctx),
+    );
+    if (!record) return undefined;
+    workspaceBindings.set(currentLiveSession, record.workspace);
+    workspaceBindingRequests.set(currentLiveSession, record.requestId);
+    return record.workspace;
+  };
+
   const contextFor = <T extends ExtensionContext>(ctx: T): T => {
-    const workspace = workspaceBindings.get(liveSessionId(ctx));
+    const workspace = restoreWorkspaceBinding(ctx);
     return workspace
       ? contextAtWorkspace(ctx, workspace)
       : contextAtPreferredWorkspace(ctx);
@@ -2900,11 +3379,11 @@ export default function goalExtension(pi: ExtensionAPI): void {
     description:
       "Start, inspect, pause, resume, or clear the session-owned Pi goal loop",
     handler: async (args, ctx) => {
-      const goalCtx = contextFor(ctx);
       try {
+        const goalCtx = contextFor(ctx);
         await runGoalCommand(pi, args, goalCtx, operationFenceFor(goalCtx));
       } catch (error) {
-        goalCtx.ui.notify(String(error), "warning");
+        ctx.ui.notify(String(error), "warning");
       }
     },
   });
@@ -2912,11 +3391,11 @@ export default function goalExtension(pi: ExtensionAPI): void {
     description:
       "Run one or many engineering tasks through the canonical bounded /goal loop; use /develop queued to promote dependency-ready tracked tasks",
     handler: async (args, ctx) => {
-      const goalCtx = contextFor(ctx);
       try {
+        const goalCtx = contextFor(ctx);
         await runDevelopCommand(pi, args, goalCtx, operationFenceFor(goalCtx));
       } catch (error) {
-        goalCtx.ui.notify(String(error), "warning");
+        ctx.ui.notify(String(error), "warning");
       }
     },
   });
@@ -2948,8 +3427,8 @@ export default function goalExtension(pi: ExtensionAPI): void {
       };
       return withGoalMutationFence(fence.live, () => serializeGoalStart(currentLiveSession, async () => {
         requireLiveGoalOperation(fence);
+        const boundWorkspace = restoreWorkspaceBinding(ctx);
         const workspace = resolveGitWorkspace(ctx.cwd, input.workspace);
-        const boundWorkspace = workspaceBindings.get(currentLiveSession);
         if (boundWorkspace && boundWorkspace !== workspace) {
           try {
             const boundGoal = await readGoalSnapshot(
@@ -2983,34 +3462,23 @@ export default function goalExtension(pi: ExtensionAPI): void {
           { requestId: input.requestId },
         );
         requireLiveGoalOperation(fence);
+        const bindingChanged =
+          workspaceBindings.get(currentLiveSession) !== workspace ||
+          workspaceBindingRequests.get(currentLiveSession) !== input.requestId;
+        if (bindingChanged) {
+          const binding = createGoalWorkspaceBinding(ctx, snapshot);
+          if (persistAndPublishGoalWorkspaceBinding(pi, binding, fence)) {
+            workspaceBindings.set(currentLiveSession, binding.workspace);
+            workspaceBindingRequests.set(
+              currentLiveSession,
+              binding.requestId,
+            );
+          }
+        }
         retainCurrentGoalNativeReceipts(
           currentLiveSession,
           goalIdentity(snapshot.fields),
         );
-        pi.events.emit(GOAL_WORKSPACE_BOUND_EVENT, {
-          version: 1,
-          sessionId: currentSession,
-          liveSessionId: currentLiveSession,
-          liveSessionCapability: liveSessionCapability(ctx),
-          workspace,
-          requestId: input.requestId,
-        });
-        if (
-          workspaceBindings.get(currentLiveSession) !== workspace ||
-          workspaceBindingRequests.get(currentLiveSession) !== input.requestId
-        ) {
-          requireLiveGoalOperation(fence);
-          workspaceBindings.set(currentLiveSession, workspace);
-          workspaceBindingRequests.set(currentLiveSession, input.requestId);
-          if (fence.deliveryAllowed?.())
-            pi.appendEntry(GOAL_BINDING_ENTRY, {
-              version: 1,
-              sessionId: currentSession,
-              workspace,
-              requestId: input.requestId,
-              createdAt: new Date().toISOString(),
-            });
-        }
         requireLiveGoalOperation(fence);
         ctx.ui.setStatus(
           STATUS_KEY,
@@ -3050,8 +3518,23 @@ export default function goalExtension(pi: ExtensionAPI): void {
     ],
     parameters: GoalGateInputSchema,
     async execute(_id, input, _signal, _onUpdate, ctx) {
-      const goalCtx = contextFor(ctx);
-      const fence = operationFenceFor(goalCtx);
+      let goalCtx: ExtensionContext;
+      let fence: GoalOperationFence;
+      try {
+        goalCtx = contextFor(ctx);
+        fence = operationFenceFor(goalCtx);
+      } catch (error) {
+        const reason = String(error);
+        return {
+          content: [{ type: "text", text: `UNAVAILABLE · ${reason}` }],
+          details: {
+            status: "unavailable",
+            requestedAction: input.action,
+            retryable: true,
+            reason,
+          },
+        };
+      }
       try {
         const snapshot = await withGoalMutationFence(fence.live, async () => {
           requireLiveGoalOperation(fence);
@@ -3110,8 +3593,11 @@ export default function goalExtension(pi: ExtensionAPI): void {
     const currentSession = sessionId(ctx);
     const currentLiveSession = liveSessionId(ctx);
     try {
-      const workspace = goalWorkspaceBinding(entries, currentSession);
-      if (workspace) workspaceBindings.set(currentLiveSession, workspace);
+      const record = goalWorkspaceBindingRecord(entries, currentSession);
+      if (record) {
+        workspaceBindings.set(currentLiveSession, record.workspace);
+        workspaceBindingRequests.set(currentLiveSession, record.requestId);
+      }
     } catch {
       if (!fence.live()) return;
       ctx.ui.notify(
@@ -3137,7 +3623,13 @@ export default function goalExtension(pi: ExtensionAPI): void {
         "warning",
       );
     }
-    const goalCtx = contextFor(ctx);
+    let goalCtx: ExtensionContext;
+    try {
+      goalCtx = contextFor(ctx);
+    } catch {
+      if (fence.live()) ctx.ui.setStatus(STATUS_KEY, undefined);
+      return;
+    }
     try {
       const snapshot = await readGoalSnapshot(goalCtx.cwd, sessionId(goalCtx));
       if (!fence.live()) return;
@@ -3171,7 +3663,12 @@ export default function goalExtension(pi: ExtensionAPI): void {
     } catch {
       return;
     }
-    const goalCtx = contextFor(ctx);
+    let goalCtx: ExtensionContext;
+    try {
+      goalCtx = contextFor(ctx);
+    } catch {
+      return;
+    }
     return withGoalMutationFence(fence.live, async () => {
     try {
       requireLiveGoalOperation(fence);
@@ -3281,7 +3778,12 @@ export default function goalExtension(pi: ExtensionAPI): void {
     const leaseCurrent = () =>
       liveGenerations.get(manager) === generation && generation.live;
     const deliveryAllowed = leaseCurrent;
-    const goalCtx = contextFor(ctx);
+    let goalCtx: ExtensionContext;
+    try {
+      goalCtx = contextFor(ctx);
+    } catch {
+      return;
+    }
     if (!leaseCurrent()) return;
     const key = runtimeScopeKey(goalCtx);
     const queue = queues.get(key) ?? { active: false };
@@ -3297,8 +3799,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", (_event, ctx) => {
     retireLiveSessionCapability(ctx);
     retireLiveGeneration(ctx);
-    const goalCtx = contextFor(ctx);
-    const currentLiveSession = liveSessionId(goalCtx);
+    const currentLiveSession = liveSessionId(ctx);
     const scopePrefix = `${currentLiveSession}\u0000`;
     for (const key of [...queues.keys()])
       if (key.startsWith(scopePrefix)) queues.delete(key);

@@ -9,12 +9,16 @@ import goalExtension, {
   parseGoalFrontmatter,
   replaceGoalField,
 } from "../extensions/goal/index.ts";
-import { goalSessionStatePath } from "../extensions/shared/continuation.ts";
+import {
+  goalSessionStatePath,
+  goalWorkspaceBinding,
+} from "../extensions/shared/continuation.ts";
 import {
   enqueueTaskItem,
   readTaskLedger,
 } from "../extensions/shared/task-manager.ts";
 import { withFileLock } from "../extensions/shared/file-lock.ts";
+import { createOrReadGoal } from "../extensions/goal/state.ts";
 
 type HandlerMap = Record<string, (...args: unknown[]) => unknown>;
 
@@ -54,7 +58,7 @@ type Harness = {
   >;
   tools: Record<string, { execute: (...args: any[]) => unknown }>;
   sent: Array<{ message: string; options: Record<string, unknown> }>;
-  entries: Array<{ customType: string; data: unknown }>;
+  entries: Array<{ type: "custom"; customType: string; data: unknown }>;
 };
 
 function harness(): Harness {
@@ -74,7 +78,7 @@ function harness(): Harness {
       handlers[name] = handler;
     },
     appendEntry(customType: string, data: unknown) {
-      entries.push({ customType, data });
+      entries.push({ type: "custom", customType, data });
     },
     events: {
       emit() {},
@@ -205,6 +209,10 @@ test("/goal persists intake before its first model turn", async () => {
     assert.equal(h.sent.length, 1);
     assert.match(h.sent[0]?.message ?? "", /\/goal started/);
     assert.doesNotMatch(h.sent[0]?.message ?? "", /SYSTEM GOAL RUNTIME|\/skill:goal/);
+    assert.equal(
+      goalWorkspaceBinding(h.entries as never, "/tmp/pi-goal-session.jsonl"),
+      await realpath(cwd),
+    );
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -225,7 +233,10 @@ test("/develop uses the configured repository when Pi starts outside Git", async
       `${JSON.stringify({ defaultWorkspace: repository })}\n`,
     );
     const h = harness();
-    await h.commands.develop.handler("Implement one bounded change", context(home));
+    await h.commands.develop.handler(
+      "Implement one bounded change",
+      context(home, [], "/tmp/pi-goal-session.jsonl", undefined, h.entries),
+    );
     const state = await readFile(
       goalSessionStatePath(repository, "/tmp/pi-goal-session.jsonl"),
       "utf8",
@@ -236,6 +247,30 @@ test("/develop uses the configured repository when Pi starts outside Git", async
       /ENOENT/,
     );
     assert.equal(h.sent.length, 1);
+    assert.equal(
+      goalWorkspaceBinding(h.entries as never, "/tmp/pi-goal-session.jsonl"),
+      await realpath(repository),
+    );
+    await h.tools.goal_gate.execute(
+      "goal-after-cache-loss",
+      {
+        action: "blocked",
+        summary: "durable slash-command binding restored",
+        expectedRevision: 1,
+      },
+      undefined,
+      undefined,
+      context(home, [], "/tmp/pi-goal-session.jsonl", undefined, h.entries),
+    );
+    assert.equal(
+      parseGoalFrontmatter(
+        await readFile(
+          goalSessionStatePath(repository, "/tmp/pi-goal-session.jsonl"),
+          "utf8",
+        ),
+      ).status,
+      "blocked",
+    );
   } finally {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
@@ -244,6 +279,45 @@ test("/develop uses the configured repository when Pi starts outside Git", async
     await rm(home, { recursive: true, force: true });
     await rm(repository, { recursive: true, force: true });
     await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("goal commands report an unavailable durable binding without escaping the handler", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-goal-invalid-binding-"));
+  const notices: string[] = [];
+  const sessionFile = "/tmp/pi-goal-invalid-binding-session.jsonl";
+  try {
+    const h = harness();
+    const entries = [
+      {
+        type: "custom",
+        customType: "goal-workspace-binding",
+        data: {
+          version: 1,
+          sessionId: sessionFile,
+          workspace: join(cwd, "missing-repository"),
+          requestId: "missing-goal",
+        },
+      },
+    ];
+    await assert.doesNotReject(
+      h.commands.goal.handler(
+        "",
+        context(cwd, notices, sessionFile, undefined, entries),
+      ),
+    );
+    assert.match(notices.at(-1) ?? "", /binding is invalid or unavailable/i);
+    const gate = (await h.tools.goal_gate.execute(
+      "invalid-binding-gate",
+      { action: "blocked", summary: "must not use ambient goal state" },
+      undefined,
+      undefined,
+      context(cwd, notices, sessionFile, undefined, entries),
+    )) as { details: { status: string; retryable: boolean } };
+    assert.equal(gate.details.status, "unavailable");
+    assert.equal(gate.details.retryable, true);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
   }
 });
 
@@ -277,6 +351,10 @@ test("/develop queued promotes ready tracked tasks into the canonical goal", asy
     );
     assert.equal(h.sent.length, 1);
     assert.match(h.sent[0]?.message ?? "", /started from queue/);
+    assert.equal(
+      goalWorkspaceBinding(h.entries as never, "/tmp/pi-goal-session.jsonl"),
+      await realpath(cwd),
+    );
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -388,6 +466,78 @@ test("agent goal_start binds an explicit repository and creates one canonical go
       parseGoalFrontmatter(await readFile(path, "utf8")).status,
       "blocked",
     );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(repository, { recursive: true, force: true });
+  }
+});
+
+test("goal_start publishes a live binding only after its durable append succeeds", async () => {
+  const home = await mkdtemp(join(tmpdir(), "pi-goal-append-home-"));
+  const repository = await mkdtemp(join(tmpdir(), "pi-goal-append-repo-"));
+  execFileSync("git", ["init", "--quiet"], { cwd: repository });
+  const tools: Record<string, { execute: (...args: any[]) => unknown }> = {};
+  const eventHandlers = new Map<string, Set<(value: unknown) => void>>();
+  const published: unknown[] = [];
+  const entries: Array<{ customType: string; data: unknown }> = [];
+  let failAppend = true;
+  const events = {
+    on(name: string, handler: (value: unknown) => void) {
+      const handlers = eventHandlers.get(name) ?? new Set<(value: unknown) => void>();
+      handlers.add(handler);
+      eventHandlers.set(name, handlers);
+      return () => handlers.delete(handler);
+    },
+    emit(name: string, value: unknown) {
+      published.push(value);
+      for (const handler of eventHandlers.get(name) ?? []) handler(value);
+    },
+  };
+  goalExtension({
+    registerCommand() {},
+    registerTool(tool: { name: string; execute: (...args: any[]) => unknown }) {
+      tools[tool.name] = tool;
+    },
+    on() {},
+    appendEntry(customType: string, data: unknown) {
+      if (failAppend) {
+        failAppend = false;
+        throw new Error("simulated durable append failure");
+      }
+      entries.push({ customType, data });
+    },
+    events,
+    sendUserMessage() {},
+  } as never);
+  const ctx = context(home, [], "/tmp/pi-goal-append-session.jsonl");
+  const input = {
+    directive: "Persist before publishing this goal",
+    requestId: "append-order",
+    workspace: repository,
+  };
+  try {
+    await assert.rejects(
+      Promise.resolve(
+        tools.goal_start.execute(
+          "append-fails",
+          input,
+          undefined,
+          undefined,
+          ctx,
+        ),
+      ),
+      /durable append failure/,
+    );
+    assert.equal(published.length, 0);
+    await tools.goal_start.execute(
+      "append-retries",
+      input,
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(entries.length, 1);
+    assert.equal(published.length, 1);
   } finally {
     await rm(home, { recursive: true, force: true });
     await rm(repository, { recursive: true, force: true });
@@ -624,6 +774,58 @@ test("agent goal_start serializes cross-repository binding for one session", asy
           .reason,
       ),
       /nonterminal goal in another repository/i,
+    );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(repositoryA, { recursive: true, force: true });
+    await rm(repositoryB, { recursive: true, force: true });
+  }
+});
+
+test("goal_start restores a durable binding before rejecting a second repository", async () => {
+  const home = await mkdtemp(join(tmpdir(), "pi-goal-agent-reload-home-"));
+  const repositoryA = await mkdtemp(join(tmpdir(), "pi-goal-agent-reload-a-"));
+  const repositoryB = await mkdtemp(join(tmpdir(), "pi-goal-agent-reload-b-"));
+  execFileSync("git", ["init", "--quiet"], { cwd: repositoryA });
+  execFileSync("git", ["init", "--quiet"], { cwd: repositoryB });
+  const sessionFile = "/tmp/pi-goal-agent-reload-session.jsonl";
+  try {
+    await createOrReadGoal(repositoryA, "Repository A active goal", sessionFile, {
+      requestId: "reload-a",
+      workspaceRoot: repositoryA,
+    });
+    const h = harness();
+    const entries = [
+      {
+        type: "custom",
+        customType: "goal-workspace-binding",
+        data: {
+          version: 1,
+          sessionId: sessionFile,
+          workspace: repositoryA,
+          requestId: "reload-a",
+        },
+      },
+    ];
+    await assert.rejects(
+      Promise.resolve(
+        h.tools.goal_start.execute(
+          "reload-cross-repository",
+          {
+            directive: "Repository B competing goal",
+            requestId: "reload-b",
+            workspace: repositoryB,
+          },
+          undefined,
+          undefined,
+          context(home, [], sessionFile, undefined, entries),
+        ),
+      ),
+      /nonterminal goal in another repository/i,
+    );
+    await assert.rejects(
+      readFile(goalSessionStatePath(repositoryB, sessionFile), "utf8"),
+      /ENOENT/,
     );
   } finally {
     await rm(home, { recursive: true, force: true });

@@ -1,6 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
 import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import {
@@ -715,12 +724,114 @@ export function contentAddressedArtifact(path: string, digest: string): boolean 
   return path.includes(digest);
 }
 
+const MAX_STABLE_ARTIFACT_BYTES = 64 * 1024 * 1024;
+const MAX_STABLE_SESSION_PREFIX_BYTES = 1024 * 1024;
+
+function readExactly(descriptor: number, length: number): Buffer {
+  const bytes = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const count = readSync(
+      descriptor,
+      bytes,
+      offset,
+      bytes.length - offset,
+      offset,
+    );
+    if (count === 0) break;
+    offset += count;
+  }
+  if (offset !== length)
+    throw new Error("Artifact changed while it was being verified.");
+  return bytes;
+}
+
+function readFromStableRegularFile(
+  path: string,
+  reader: (descriptor: number, size: number) => Buffer,
+): Buffer {
+  const requested = resolve(path);
+  const requestedStat = lstatSync(requested);
+  if (requestedStat.isSymbolicLink() || !requestedStat.isFile())
+    throw new Error("Artifact must be a readable non-symlink regular file.");
+  const canonical = realpathSync(requested);
+  const descriptor = openSync(
+    canonical,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const before = fstatSync(descriptor);
+    if (
+      !before.isFile() ||
+      !Number.isSafeInteger(before.size) ||
+      before.size < 0
+    )
+      throw new Error("Artifact must be a regular file with a valid size.");
+    const bytes = reader(descriptor, before.size);
+    const after = fstatSync(descriptor);
+    const currentPathStat = lstatSync(canonical);
+    if (
+      currentPathStat.isSymbolicLink() ||
+      !currentPathStat.isFile() ||
+      realpathSync(canonical) !== canonical ||
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs ||
+      before.ctimeMs !== after.ctimeMs ||
+      before.dev !== currentPathStat.dev ||
+      before.ino !== currentPathStat.ino ||
+      before.size !== currentPathStat.size ||
+      before.mtimeMs !== currentPathStat.mtimeMs ||
+      before.ctimeMs !== currentPathStat.ctimeMs
+    )
+      throw new Error("Artifact changed while it was being verified.");
+    return bytes;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+/** Read one bounded regular file without following or reopening its path. */
+export function readStableRegularFile(
+  path: string,
+  maxBytes = MAX_STABLE_ARTIFACT_BYTES,
+): Buffer {
+  return readFromStableRegularFile(path, (descriptor, size) => {
+    if (size > maxBytes)
+      throw new Error(
+        `Artifact must be a regular file no larger than ${maxBytes} bytes.`,
+      );
+    const bytes = readExactly(descriptor, size);
+    if (readSync(descriptor, Buffer.alloc(1), 0, 1, size) !== 0)
+      throw new Error("Artifact changed while it was being verified.");
+    return bytes;
+  });
+}
+
+/** Read only the stable JSONL prefix needed to authenticate a child session. */
+export function readStableRegularFilePrefix(
+  path: string,
+  maxBytes = MAX_STABLE_SESSION_PREFIX_BYTES,
+): Buffer {
+  return readFromStableRegularFile(path, (descriptor, size) =>
+    readExactly(descriptor, Math.min(size, maxBytes)),
+  );
+}
+
 /** Materialize caller-supplied evidence as immutable, session-local bytes. */
 export async function materializeGoalArtifact(
   cwd: string,
   currentSession: string,
   kind: string,
   supplied: { content?: string; artifact?: string },
+  options: {
+    authenticatedExternal?: Readonly<{
+      root: string;
+      path: string;
+      bytes: Buffer;
+    }>;
+  } = {},
 ): Promise<{ artifact: string; digest: string }> {
   const fence = activeMutationFence();
   const requireLive = (): void => {
@@ -736,15 +847,39 @@ export async function materializeGoalArtifact(
     bytes = Buffer.from(supplied.content, "utf8");
   } else {
     const candidate = resolve(cwd, supplied.artifact!);
-    if (candidate !== workspace && !candidate.startsWith(`${workspace}${sep}`))
-      throw new Error("Supplied artifact must be inside the workspace.");
-    if (!existsSync(candidate) || lstatSync(candidate).isSymbolicLink())
+    if (!existsSync(candidate))
+      throw new Error("Supplied artifact must be a readable non-symlink file.");
+    const candidateStat = lstatSync(candidate);
+    if (candidateStat.isSymbolicLink() || !candidateStat.isFile())
       throw new Error("Supplied artifact must be a readable non-symlink file.");
     const canonical = realpathSync(candidate);
-    if (canonical !== workspace && !canonical.startsWith(`${workspace}${sep}`))
-      throw new Error("Supplied artifact escapes the canonical workspace.");
-    bytes = await readFile(canonical);
-    requireLive();
+    const insideWorkspace =
+      canonical === workspace || canonical.startsWith(`${workspace}${sep}`);
+    if (!insideWorkspace && !options.authenticatedExternal)
+      throw new Error(
+        "Supplied artifact must be inside the workspace or authenticated completed subagent output.",
+      );
+    if (!insideWorkspace) {
+      const authenticated = options.authenticatedExternal!;
+      const authenticatedRoot = realpathSync(authenticated.root);
+      if (
+        canonical !== authenticatedRoot &&
+        !canonical.startsWith(`${authenticatedRoot}${sep}`)
+      )
+        throw new Error(
+          "Supplied artifact is outside its authenticated completed subagent output root.",
+        );
+      if (canonical !== resolve(authenticated.path))
+        throw new Error(
+          "Supplied artifact does not match its authenticated completed child output path.",
+        );
+      if (!Buffer.isBuffer(authenticated.bytes))
+        throw new Error("Authenticated external artifact bytes are unavailable.");
+      bytes = Buffer.from(authenticated.bytes);
+    } else {
+      bytes = readStableRegularFile(canonical);
+      requireLive();
+    }
   }
   const digest = sha256(bytes);
   const artifactRoot = join(dirname(goalStatePath(cwd, currentSession)), "artifacts");

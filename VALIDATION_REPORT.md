@@ -17,12 +17,12 @@ The canonical development checkout remains:
 
 ## Automated evidence
 
-- Root unit and integration suite: **305/305 passed**.
+- Root unit and integration suite: **314/314 passed**.
 - Hermes memory concurrency and filesystem suite: **107/107 passed**.
 - Hermes TypeScript typecheck: passed with no diagnostics.
 - Controller focused suite: **35/35 passed**.
-- Conductor focused suite: **20/20 passed**.
-- Goal-gate focused suite: **39/39 passed**.
+- Conductor focused suite: **21/21 passed**.
+- Goal-gate focused suite: **43/43 passed**.
 - Portable transaction suite: **18/18 passed**.
 - Clean-install environment isolation regression: **1/1 passed**.
 - npm install scripts are version-pinned and strict-allow enforced. The only
@@ -59,6 +59,12 @@ runtime warnings from the repaired candidate.
 - Goal state, CAS mutations, workspace bindings, native receipts, pending
   prompts, and continuation markers are isolated per session. Runtime receipt
   caches retain only the current goal and are capped at 256 entries.
+- Every goal entry point persists its authenticated workspace binding before
+  same-turn publication. Reloads and cache loss restore it from the owning
+  session log; a malformed or unavailable binding returns an explicit
+  unavailable status and cannot redirect mutation into an ambient directory.
+- Two simultaneously live sessions retain independent Conductor scopes,
+  kickoffs, repository bindings, goal gates, status, and shutdown cleanup.
 - Parent model selection, failover cooldown, and deferred selection are local
   to the invoking session. Explicit per-run model and thinking choices remain
   authoritative.
@@ -85,6 +91,13 @@ runtime warnings from the repaired candidate.
   unavailable fingerprints invalidate stale evidence instead of accepting it.
 - Runtime-owned `.pi` state is excluded from source proof, while tracked `.pi`
   extension source remains included.
+- Completed native-child research output can be consumed from Pi's artifact
+  store without copying it into the repository. The current parent completion,
+  attested child metadata, workspace, and the child's exact authoritative
+  output path must agree; captured bytes are then materialized into immutable
+  goal-local storage. Failed, foreign, sibling, arbitrary, symlinked, and
+  concurrently replaced sources are rejected. Long child sessions are checked
+  from a stable bounded prefix instead of being blocked by unrelated history.
 - Legacy PASS state without a source fingerprint restores as retryable
   attention-required state; it never adopts a fresh fingerprint as proof of
   old work.

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type {
   ExtensionAPI,
@@ -474,7 +475,8 @@ class ConductorRuntime {
       return;
     }
     if (!authenticatedWorkspace) return;
-    this.purgeSessionScopes(record.liveSessionId, false);
+    const targetScope = `${record.liveSessionId}\u0000${resolve(authenticatedWorkspace)}`;
+    this.purgeSessionScopesExcept(record.liveSessionId, targetScope);
     this.liveWorkspaceBindings.set(record.liveSessionId, {
       ...durableRecord,
       workspace: authenticatedWorkspace,
@@ -482,7 +484,14 @@ class ConductorRuntime {
   }
 
   private scopeKey(ctx: ExtensionContext): string {
-    return `${liveSessionIdentity(ctx)}\u0000${resolve(this.workspace(ctx))}`;
+    const workspace = this.workspace(ctx);
+    let canonicalWorkspace: string;
+    try {
+      canonicalWorkspace = realpathSync(resolve(workspace));
+    } catch {
+      canonicalWorkspace = resolve(workspace);
+    }
+    return `${liveSessionIdentity(ctx)}\u0000${canonicalWorkspace}`;
   }
 
   private scopedKey(ctx: ExtensionContext, key: string): string {
@@ -668,7 +677,16 @@ class ConductorRuntime {
   }
 
   async command(args: string, ctx: ExtensionCommandContext): Promise<void> {
-    const boundSummary = await this.bindContext(ctx);
+    let boundSummary: string;
+    try {
+      boundSummary = await this.bindContext(ctx);
+    } catch (error) {
+      ctx.ui.notify(
+        `Conductor unavailable because its goal workspace binding is unavailable or invalid: ${String(error)}`,
+        "warning",
+      );
+      return;
+    }
     const fence = this.goalFence(ctx);
     if (!fence.live()) return;
     const value = args.trim();
@@ -940,7 +958,14 @@ class ConductorRuntime {
   }
 
   async tool(input: ConductorInput, ctx: ExtensionContext) {
-    const boundSummary = await this.bindContext(ctx);
+    let boundSummary: string;
+    try {
+      boundSummary = await this.bindContext(ctx);
+    } catch (error) {
+      const summary = `Conductor unavailable because its goal workspace binding is unavailable or invalid: ${String(error)}`;
+      if (input.action === "status") return { summary, unavailable: true };
+      throw new Error(summary);
+    }
     const fence = this.goalFence(ctx);
     if (!fence.live())
       throw new Error("The Conductor session has already shut down.");
@@ -1192,6 +1217,20 @@ class ConductorRuntime {
     if (removeBinding) this.liveWorkspaceBindings.delete(session);
   }
 
+  private purgeSessionScopesExcept(session: string, retainedScope: string): void {
+    // A true workspace change intentionally retires the old context and every
+    // fence captured from it. Only same-workspace publication stays live.
+    const prefix = `${session}\u0000`;
+    const retainedPrefix = `${retainedScope}\u0000`;
+    for (const key of [...this.contexts.keys()])
+      if (key.startsWith(prefix) && key !== retainedScope)
+        this.contexts.delete(key);
+    for (const collection of [this.activeRuns, this.wakeKeys])
+      for (const value of [...collection])
+        if (value.startsWith(prefix) && !value.startsWith(retainedPrefix))
+          collection.delete(value);
+  }
+
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     const result = this.transitionQueue.then(work, work);
     this.transitionQueue = result.then(
@@ -1383,10 +1422,22 @@ export default function conductorExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     activateLiveSessionCapability(ctx);
-    await runtime.bindContext(ctx);
+    try {
+      await runtime.bindContext(ctx);
+    } catch (error) {
+      ctx.ui.notify(
+        `Conductor unavailable because its goal workspace binding is unavailable or invalid: ${String(error)}`,
+        "warning",
+      );
+    }
   });
   pi.on("agent_settled", async (_event, ctx) => {
-    await runtime.bindContext(ctx);
+    try {
+      await runtime.bindContext(ctx);
+    } catch {
+      // A missing bound repository is already surfaced at startup and through
+      // explicit status. Settled turns must not create unhandled rejections.
+    }
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     retireLiveSessionCapability(ctx);
