@@ -26,18 +26,44 @@ export type OrchestrationActivity = {
 };
 
 const SECRET_SHAPES =
-  /(?:crsr_[A-Za-z0-9]{12,}|(?:sk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,})/gi;
+  /(?:\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|crsr_[A-Za-z0-9]{12,}|(?:sk|ghp|github_pat|glpat|xox[baprs])[-_][A-Za-z0-9_-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/gi;
 
 export function safeActivityText(value: unknown, maxLength = 180): string {
   const normalized = String(value ?? "")
     .replace(SECRET_SHAPES, "[redacted]")
-    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!normalized) return "Activity update";
   return normalized.length <= maxLength
     ? normalized
     : `${normalized.slice(0, Math.max(1, maxLength - 1))}…`;
+}
+
+export function orchestrationActivityPriority(
+  activity: OrchestrationActivity,
+): number {
+  if (activity.tone === "error" || activity.tone === "warning") return 4;
+  if (activity.kind === "notification") return 3;
+  if (activity.kind === "handoff" || activity.tone === "success") return 2;
+  if (activity.kind === "orchestrator") return 1;
+  return 0;
+}
+
+/** Retain a bounded activity set without letting routine chatter evict priority events. */
+export function retainOrchestrationActivities(
+  activities: readonly OrchestrationActivity[],
+  limit = 12,
+): OrchestrationActivity[] {
+  return [...activities]
+    .sort(
+      (left, right) =>
+        orchestrationActivityPriority(right) -
+          orchestrationActivityPriority(left) ||
+        right.timestamp - left.timestamp,
+    )
+    .slice(0, Math.max(0, limit))
+    .sort((left, right) => left.timestamp - right.timestamp);
 }
 
 export function orchestrationActivities(
@@ -89,7 +115,5 @@ export function orchestrationActivities(
         : {}),
     });
   }
-  return records
-    .sort((left, right) => left.timestamp - right.timestamp)
-    .slice(-Math.max(0, limit));
+  return retainOrchestrationActivities(records, limit);
 }

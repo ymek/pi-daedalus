@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import developerBoardExtension, {
   boardLayout,
@@ -23,7 +29,15 @@ import {
   orchestrationActivities,
   safeActivityText,
 } from "../extensions/shared/orchestration-activity.ts";
-import type { TaskLedger } from "../extensions/shared/task-manager.ts";
+import {
+  taskLedgerPath,
+  type TaskLedger,
+} from "../extensions/shared/task-manager.ts";
+import {
+  readGoalChecklist,
+  updateGoalChecklist,
+  writeNewGoal,
+} from "../extensions/goal/state.ts";
 
 const SESSION = "/tmp/pi-developer-board-session.jsonl";
 
@@ -70,6 +84,48 @@ test("orchestration activity is bounded, sanitized, and session-entry only", () 
   assert.equal(activities.length, 1);
   assert.match(activities[0]?.summary ?? "", /\[redacted\]/);
   assert.equal(safeActivityText("a\n b"), "a b");
+  assert.equal(/[\x00-\x1f\x7f-\x9f]/.test(safeActivityText("a\x1b[31m\x07 b")), false);
+  for (const secret of [
+    `Bearer ${"a".repeat(24)}`,
+    `glpat-${"b".repeat(20)}`,
+    `AKIA${"C".repeat(16)}`,
+    `eyJ${"d".repeat(10)}.${"e".repeat(10)}.${"f".repeat(10)}`,
+  ])
+    assert.equal(safeActivityText(secret), "[redacted]");
+
+  const retained = orchestrationActivities(
+    [
+      {
+        type: "custom",
+        customType: "pi-developer-orchestration-activity",
+        data: {
+          version: 1,
+          id: "priority-failure",
+          timestamp: 1,
+          kind: "notification",
+          tone: "error",
+          summary: "writer failed before handoff",
+        },
+      },
+      ...Array.from({ length: 13 }, (_, index) => ({
+        type: "custom",
+        customType: "pi-developer-orchestration-activity",
+        data: {
+          version: 1,
+          id: `routine-${index}`,
+          timestamp: index + 2,
+          kind: "agent",
+          tone: "info",
+          summary: `agent-${index} started`,
+        },
+      })),
+    ],
+    12,
+  );
+  assert.equal(retained.length, 12);
+  assert.ok(retained.some((item) => item.id === "priority-failure"));
+  assert.equal(retained.some((item) => item.id === "routine-0"), false);
+  assert.ok(retained.some((item) => item.id === "routine-12"));
 });
 
 test("board groups work by attention and readiness with explainable progress", () => {
@@ -91,10 +147,8 @@ test("board groups work by attention and readiness with explainable progress", (
     view.items.map((entry) => entry.group),
     ["Needs attention", "Ready now", "In progress", "Waiting", "Completed"],
   );
-  assert.equal(view.progress.proven, 1);
-  assert.equal(view.progress.total, 4);
-  assert.equal(view.progress.percent, 25);
-  assert.match(view.summary, /1 of 4 required tasks proven \(25%\)/);
+  assert.deepEqual(view.progress, { proven: 0, total: 0 });
+  assert.match(view.summary, /4 tracked ledger tasks; no active goal/);
   assert.match(
     view.items.find((entry) => entry.id === "waiting-child")?.blocker ?? "",
     /active root/i,
@@ -104,7 +158,7 @@ test("board groups work by attention and readiness with explainable progress", (
 
   const empty = buildDeveloperBoardView(ledger([]));
   assert.equal(empty.progress.percent, undefined);
-  assert.match(empty.summary, /Planning work/);
+  assert.match(empty.summary, /No active goal or tracked ledger tasks/);
   assert.equal(friendlyModeLabel("future-mode"), "Other message (future-mode)");
   assert.equal(printableFilterInput("a"), "a");
   assert.equal(printableFilterInput("\u001b[97u"), "a");
@@ -154,7 +208,20 @@ test("goal-backed progress counts only current-revision PROVEN MUST work", () =>
           allowedPaths: ["docs/**"],
         },
       ],
-      lanes: [],
+      lanes: [
+        {
+          taskId: "must-stale",
+          nativeRunId: "retry-exhausted-run",
+          agent: "software-implementer",
+          authority: "writer",
+          state: "terminal",
+          failureClass: "retry-cap-exhausted",
+          attempt: 2,
+          retryCap: 2,
+          recoveryHistory: [],
+          eventKeys: [],
+        },
+      ],
     },
   });
   assert.deepEqual(view.progress, { proven: 1, total: 2, percent: 50 });
@@ -163,6 +230,8 @@ test("goal-backed progress counts only current-revision PROVEN MUST work", () =>
     view.items.map((entry) => entry.id),
     ["goal:must-stale", "goal:must-current"],
   );
+  assert.equal(view.items[0]?.group, "Needs attention");
+  assert.match(view.items[0]?.blocker ?? "", /retry-cap-exhausted/);
 });
 
 test("board layout is responsive and render lines never exceed width", () => {
@@ -186,14 +255,33 @@ test("board layout is responsive and render lines never exceed width", () => {
       },
     ]),
   );
-  for (const width of [36, 50, 90, 140]) {
+  assert.deepEqual(renderDeveloperBoardLines(view, 0), []);
+  assert.deepEqual(renderDeveloperBoardLines(view, 36, 0, false, 0), []);
+  for (const width of [1, 2, 3, 36, 50, 90, 140]) {
     const lines = renderDeveloperBoardLines(view, width, 0, width >= 120);
     assert.ok(lines.length > 0);
     assert.ok(
       lines.every((line) => stripAnsi(line).length <= width),
       `${width}: ${lines.join("\n")}`,
     );
+    if (width === 50) {
+      assert.match(stripAnsi(lines[0] ?? ""), /^\s*Pi Developer Packages/);
+      assert.ok(lines.some((line) => /— Needs attention —/.test(stripAnsi(line))));
+    }
   }
+
+  const large = buildDeveloperBoardView(
+    ledger(
+      Array.from({ length: 60 }, (_, index) =>
+        item(`bounded-${index}`, "queued"),
+      ),
+    ),
+  );
+  assert.ok(renderDeveloperBoardLines(large, 80).length <= 40);
+  for (const height of [1, 2, 5, 12])
+    assert.ok(
+      renderDeveloperBoardLines(large, 80, 0, false, height).length <= height,
+    );
 });
 
 test("dashboard projects tracker revisions, persisted lanes, and honest absent states", () => {
@@ -282,6 +370,18 @@ test("dashboard projects tracker revisions, persisted lanes, and honest absent s
           recoveryHistory: [],
           eventKeys: [],
         },
+        {
+          taskId: "exhausted",
+          nativeRunId: "e",
+          agent: "e",
+          authority: "writer" as const,
+          state: "terminal" as const,
+          failureClass: "retry-cap-exhausted",
+          attempt: 2,
+          retryCap: 2,
+          recoveryHistory: [],
+          eventKeys: [],
+        },
       ],
     },
   };
@@ -291,7 +391,7 @@ test("dashboard projects tracker revisions, persisted lanes, and honest absent s
   assert.deepEqual(tracker.proof, { proven: 1, total: 2, open: 1 });
   assert.deepEqual(tracker.lanes, {
     active: 1,
-    attention: 1,
+    attention: 2,
     retryPlanned: 1,
     acceptedTerminal: 1,
     items: [
@@ -299,18 +399,44 @@ test("dashboard projects tracker revisions, persisted lanes, and honest absent s
       { taskId: "stale", agent: "b", state: "attention", attempt: 1, retryCap: 2 },
       { taskId: "optional", agent: "c", state: "retry-planned", attempt: 1, retryCap: 2 },
       { taskId: "done", agent: "d", state: "accepted", attempt: 1, retryCap: 2 },
+      {
+        taskId: "exhausted",
+        agent: "e",
+        state: "terminal",
+        attempt: 2,
+        retryCap: 2,
+        failureClass: "retry-cap-exhausted",
+      },
     ],
   });
   assert.equal(tracker.goalRevision, 9);
+  const blockedGoal = projectTrackerStatus({ ...goal, status: "blocked" });
+  assert.equal(blockedGoal.state, "blocked");
+  assert.equal(blockedGoal.blockedSource, "goal");
+  assert.equal(blockedGoal.status, "blocked");
+  assert.deepEqual(
+    projectAgentProgress(tracker).find((agent) => agent.taskId === "exhausted"),
+    {
+      taskId: "exhausted",
+      agent: "e",
+      state: "terminal",
+      attempt: 2,
+      retryCap: 2,
+      failureClass: "retry-cap-exhausted",
+      percent: 0,
+      progressLabel: "retry exhausted",
+    },
+  );
   assert.equal(projectTrackerStatus(undefined).state, "no-goal");
   assert.equal(
     projectTrackerStatus(undefined, { unavailable: true }).state,
     "unavailable",
   );
-  assert.equal(
-    projectTrackerStatus(undefined, { ledgerBlocked: true }).state,
-    "blocked",
-  );
+  const ledgerBlocked = projectTrackerStatus(undefined, {
+    ledgerBlocked: true,
+  });
+  assert.equal(ledgerBlocked.state, "blocked");
+  assert.equal(ledgerBlocked.blockedSource, "ledger");
 });
 
 test("dashboard renders mission control and agent communications as bounded halves", () => {
@@ -356,12 +482,112 @@ test("dashboard renders mission control and agent communications as bounded halv
       lines.findIndex((line) => line.includes("AGENT COMMS")),
   );
   assert.ok(lines.some((line) => line.includes("feature/elite-ui")));
+  assert.ok(lines.some((line) => line.includes("NO ACTIVE GOAL")));
   assert.ok(lines.some((line) => line.includes("reviewer")), lines.join("\n"));
   assert.ok(lines.some((line) => /esc unfocus/.test(line)));
   assert.ok(
     lines.every((line) => stripAnsi(line).length <= 48),
     lines.join("\n"),
   );
+  for (const narrowWidth of [0, 1, 2, 3, 4, 5, 18]) {
+    const narrowLines = renderDashboardLines(dashboard, narrowWidth, 13, 3);
+    assert.ok(
+      narrowLines.every((line) => stripAnsi(line).length <= narrowWidth),
+      `width ${narrowWidth}:\n${narrowLines.join("\n")}`,
+    );
+  }
+  for (const narrowHeight of [0, 1, 2, 3, 9])
+    assert.ok(
+      renderDashboardLines(dashboard, 48, narrowHeight, 3).length <=
+        narrowHeight,
+    );
+
+  const crowdedLines = renderDashboardLines(
+    {
+      ...dashboard,
+      agents: Array.from({ length: 8 }, (_, index) => ({
+        taskId: `task-${index}`,
+        agent: `agent-${index}`,
+        state: index === 7 ? "terminal" : "running",
+        percent: index === 7 ? 0 : 45,
+        progressLabel: index === 7 ? "retry exhausted" : "executing",
+        attempt: index === 7 ? 2 : 1,
+        retryCap: 2,
+        ...(index === 7
+          ? { failureClass: "retry-cap-exhausted" }
+          : {}),
+      })),
+      activity: [
+        ...(dashboard.activity ?? []),
+        {
+          version: 1,
+          id: "newer-routine-event",
+          timestamp: 2,
+          kind: "agent",
+          tone: "info",
+          summary: "agent-7 started routine work",
+        },
+      ],
+    },
+    48,
+    20,
+  );
+  assert.ok(
+    crowdedLines.some((line) => line.includes("orchestrator ↔ subagent feed")),
+    crowdedLines.join("\n"),
+  );
+  assert.ok(
+    crowdedLines.some((line) => line.includes("reviewer → orchestrator")),
+    crowdedLines.join("\n"),
+  );
+  assert.equal(
+    crowdedLines.some((line) => line.includes("started routine work")),
+    false,
+    crowdedLines.join("\n"),
+  );
+  assert.ok(
+    crowdedLines.some((line) => line.includes("more agents")),
+    crowdedLines.join("\n"),
+  );
+  assert.ok(
+    crowdedLines.some((line) => line.includes("retry exhausted")),
+    crowdedLines.join("\n"),
+  );
+
+  const blockedLines = renderDashboardLines(
+    { ...dashboard, tracker: projectTrackerStatus(undefined, { ledgerBlocked: true }) },
+    48,
+    20,
+  );
+  assert.ok(blockedLines.some((line) => line.includes("STATE BLOCKED")));
+  assert.ok(
+    blockedLines.some((line) => line.includes("Task state blocked")),
+  );
+  assert.equal(blockedLines.some((line) => line.includes("Goal blocked")), false);
+  const goalBlockedLines = renderDashboardLines(
+    {
+      ...dashboard,
+      tracker: {
+        ...tracker,
+        state: "blocked",
+        blockedSource: "goal",
+        status: "blocked",
+      },
+    },
+    48,
+    20,
+  );
+  assert.ok(goalBlockedLines.some((line) => line.includes("GOAL BLOCKED")));
+  assert.ok(goalBlockedLines.some((line) => line.includes("Goal blocked")));
+  const unavailableLines = renderDashboardLines(
+    { ...dashboard, tracker: projectTrackerStatus(undefined, { unavailable: true }) },
+    48,
+    20,
+  );
+  assert.ok(
+    unavailableLines.some((line) => line.includes("Goal unavailable")),
+  );
+
   assert.equal(dashboardPersistentVisible(120, 20), true);
   assert.equal(dashboardPersistentVisible(119, 40), false);
   assert.equal(dashboardPersistentVisible(160, 19), false);
@@ -369,7 +595,52 @@ test("dashboard renders mission control and agent communications as bounded halv
     percent: 45,
     label: "executing",
   });
-  assert.equal(agentLifecycleProgress("accepted").percent, 100);
+  assert.deepEqual(agentLifecycleProgress("terminal"), {
+    percent: 90,
+    label: "handoff returned",
+  });
+  assert.deepEqual(
+    agentLifecycleProgress("terminal", "retry-cap-exhausted"),
+    { percent: 0, label: "retry exhausted" },
+  );
+  assert.deepEqual(agentLifecycleProgress("accepted"), {
+    percent: 100,
+    label: "handoff accepted",
+  });
+});
+
+test("board projections sanitize durable content and no-goal dashboard metrics", () => {
+  const unsafe = `Deploy crsr_${"a".repeat(30)}\n\x1b[31mnow`;
+  const view = buildDeveloperBoardView(
+    ledger([{ ...item("unsafe", "blocked"), payload: { schemaVersion: 1, summary: unsafe }, lastReason: unsafe }]),
+  );
+  assert.match(view.items[0]?.title ?? "", /\[redacted\]/);
+  assert.equal(view.items[0]?.title.includes("\x1b"), false);
+  assert.equal(view.items[0]?.blocker?.includes("\x1b"), false);
+  assert.deepEqual(view.progress, { proven: 0, total: 0 });
+  const boardLines = renderDeveloperBoardLines(view, 36);
+  assert.equal(stripAnsi(boardLines.join("\n")).includes("\x1b"), false);
+  const dashboardLines = renderDashboardLines(
+    buildDashboardView(view, projectTrackerStatus(undefined), {
+      activity: [{ version: 1, id: "unsafe-activity", timestamp: 1, kind: "notification", tone: "warning", summary: unsafe }],
+    }),
+    48,
+    16,
+  );
+  assert.ok(dashboardLines.some((line) => line.includes("no active goal")));
+  assert.equal(stripAnsi(dashboardLines.join("\n")).includes("\x1b"), false);
+  assert.equal(dashboardLines.join("\n").includes(`crsr_${"a".repeat(30)}`), false);
+});
+
+test("dashboard exposes loading, refresh, current, and stale last-good states", () => {
+  const board = buildDeveloperBoardView(ledger([]));
+  const tracker = projectTrackerStatus(undefined);
+  const lines = (options: { refreshing?: boolean; lastGood?: boolean }) =>
+    renderDashboardLines(buildDashboardView(board, tracker, options), 60, 16).join("\n");
+  assert.match(lines({ refreshing: true, lastGood: false }), /Loading dashboard state/);
+  assert.match(lines({ refreshing: true, lastGood: true }), /Refreshing.*last known good/);
+  assert.match(lines({ refreshing: false, lastGood: false }), /Dashboard current/);
+  assert.match(lines({ refreshing: false, lastGood: true }), /Refresh failed.*last known good/);
 });
 
 function stripAnsi(value: string): string {
@@ -377,7 +648,9 @@ function stripAnsi(value: string): string {
 }
 
 type Harness = ReturnType<typeof harness>;
-function harness() {
+function harness(
+  dependencies: Parameters<typeof developerBoardExtension>[1] = {},
+) {
   const commands: Record<
     string,
     { handler: (args: string, ctx: any) => unknown }
@@ -385,38 +658,49 @@ function harness() {
   const tools: Record<string, { execute: (...args: any[]) => unknown }> = {};
   const handlers: Record<string, (...args: any[]) => unknown> = {};
   const events: Record<string, (...args: any[]) => unknown> = {};
+  const eventListeners = new Map<string, Set<(...args: any[]) => unknown>>();
   const sent: Array<{ message: string; options?: Record<string, unknown> }> =
     [];
   const outputs: string[] = [];
-  developerBoardExtension({
-    registerCommand(name: string, value: (typeof commands)[string]) {
-      commands[name] = value;
-    },
-    registerTool(value: {
-      name: string;
-      execute: (...args: any[]) => unknown;
-    }) {
-      tools[value.name] = value;
-    },
-    on(name: string, value: (...args: any[]) => unknown) {
-      handlers[name] = value;
-    },
-    events: {
+  developerBoardExtension(
+    {
+      registerCommand(name: string, value: (typeof commands)[string]) {
+        commands[name] = value;
+      },
+      registerTool(value: {
+        name: string;
+        execute: (...args: any[]) => unknown;
+      }) {
+        tools[value.name] = value;
+      },
       on(name: string, value: (...args: any[]) => unknown) {
-        events[name] = value;
-        return () => delete events[name];
+        handlers[name] = value;
       },
-      emit(name: string, value: unknown) {
-        events[name]?.(value);
+      events: {
+        on(name: string, value: (...args: any[]) => unknown) {
+          const listeners = eventListeners.get(name) ?? new Set();
+          eventListeners.set(name, listeners);
+          listeners.add(value);
+          events[name] = (...args: any[]) =>
+            Promise.all([...listeners].map((listener) => listener(...args)));
+          return () => {
+            listeners.delete(value);
+            if (listeners.size === 0) delete events[name];
+          };
+        },
+        emit(name: string, value: unknown) {
+          events[name]?.(value);
+        },
       },
-    },
-    sendUserMessage(message: string, options?: Record<string, unknown>) {
-      sent.push({ message, options });
-    },
-    sendMessage(message: { content: string }) {
-      outputs.push(message.content);
-    },
-  } as never);
+      sendUserMessage(message: string, options?: Record<string, unknown>) {
+        sent.push({ message, options });
+      },
+      sendMessage(message: { content: string }) {
+        outputs.push(message.content);
+      },
+    } as never,
+    dependencies,
+  );
   return { commands, tools, handlers, events, sent, outputs };
 }
 
@@ -425,6 +709,7 @@ function context(
   mode: "tui" | "rpc" | "json" | "print",
   calls: string[],
   entries: unknown[] = [],
+  sessionFile = SESSION,
 ) {
   return {
     cwd,
@@ -432,8 +717,8 @@ function context(
     hasUI: mode === "tui" || mode === "rpc",
     isIdle: () => false,
     sessionManager: {
-      getSessionFile: () => SESSION,
-      getSessionId: () => "developer-board-session",
+      getSessionFile: () => sessionFile,
+      getSessionId: () => sessionFile,
       getEntries: () => entries,
     },
     ui: {
@@ -466,13 +751,46 @@ function context(
   };
 }
 
+async function ownNativeRuns(
+  cwd: string,
+  sessionFile: string,
+  runIds: readonly string[],
+): Promise<void> {
+  await writeNewGoal(cwd, "Dashboard native ownership", sessionFile);
+  await updateGoalChecklist(
+    cwd,
+    0,
+    (current) => ({
+      ...current,
+      revision: 1,
+      lanes: runIds.map((runId) => ({
+        taskId: `task-${runId}`,
+        nativeRunId: runId,
+        agent: "reviewer",
+        authority: "read-only" as const,
+        state: "running" as const,
+        attempt: 1,
+        retryCap: 2,
+        recoveryHistory: [],
+        eventKeys: [],
+      })),
+    }),
+    sessionFile,
+  );
+}
+
 test("persistent dashboard starts once without blocking and uses its exact overlay handle", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-runtime-"));
   try {
+    await ownNativeRuns(cwd, SESSION, [
+      "run-1",
+      ...Array.from({ length: 13 }, (_, index) => `routine-${index}`),
+    ]);
     const h = harness();
     const calls: string[] = [];
     const ctx = context(cwd, "tui", calls);
     const handleCalls: string[] = [];
+    const unfocusArgumentCounts: number[] = [];
     let component:
       | { handleInput(data: string): void; render(width: number): string[] }
       | undefined;
@@ -481,7 +799,10 @@ test("persistent dashboard starts once without blocking and uses its exact overl
       setHidden: (hidden: boolean) => handleCalls.push(`hidden:${hidden}`),
       isHidden: () => false,
       focus: () => handleCalls.push("focus"),
-      unfocus: () => handleCalls.push("unfocus"),
+      unfocus: (...args: unknown[]) => {
+        unfocusArgumentCounts.push(args.length);
+        handleCalls.push("unfocus");
+      },
       isFocused: () => false,
     };
     (ctx.ui as any).custom = (factory: any, options: any) => {
@@ -510,21 +831,35 @@ test("persistent dashboard starts once without blocking and uses its exact overl
     );
     await h.commands["developer-board"].handler("show", ctx);
     await h.commands["developer-board"].handler("show", ctx);
-    h.events["subagent:async-started"]?.({
+    await h.events["subagent:async-started"]?.({
       runId: "run-1",
       agent: "reviewer",
       taskPreview: "Review queue behavior",
     });
-    h.events["subagent:control-event"]?.({
+    await h.events["subagent:control-event"]?.({
       runId: "run-1",
       agent: "reviewer",
       reason: "supervisor_request",
       message: "Need an orchestration decision",
     });
+    const attentionRendered = component?.render(42) ?? [];
+    assert.ok(
+      attentionRendered.some((line) => /reviewer.*35%/.test(line)),
+      attentionRendered.join("\n"),
+    );
+    for (let index = 0; index < 13; index += 1)
+      await h.events["subagent:async-started"]?.({
+        runId: `routine-${index}`,
+        agent: `worker-${index}`,
+        taskPreview: `Routine task ${index}`,
+      });
     const rendered = component?.render(42) ?? [];
-    assert.ok(rendered.some((line) => /reviewer.*35%/.test(line)), rendered.join("\n"));
     assert.ok(
       rendered.some((line) => /Need an/.test(line)),
+      rendered.join("\n"),
+    );
+    assert.ok(
+      rendered.some((line) => /reviewer.*35%/.test(line)),
       rendered.join("\n"),
     );
     assert.equal(calls.filter((call) => call === "custom").length, 1);
@@ -535,6 +870,7 @@ test("persistent dashboard starts once without blocking and uses its exact overl
     await h.commands["developer-board"].handler("toggle", ctx);
     component?.handleInput("\u001b");
     await h.handlers.session_shutdown({}, ctx);
+    assert.deepEqual(unfocusArgumentCounts, [0]);
     assert.deepEqual(handleCalls, [
       "hidden:false",
       "hidden:true",
@@ -547,6 +883,523 @@ test("persistent dashboard starts once without blocking and uses its exact overl
     ]);
   } finally {
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("persistent dashboard queues focus and retains the newest control event per run", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-focus-"));
+  try {
+    await ownNativeRuns(cwd, SESSION, ["current", "other"]);
+    const h = harness();
+    const ctx = context(cwd, "tui", []);
+    let capture: ((handle: any) => void) | undefined;
+    let component: { render(width: number): string[] } | undefined;
+    (ctx.ui as any).custom = (factory: any, options: any) => {
+      component = factory(
+        { terminal: { columns: 140, rows: 30 }, requestRender() {} },
+        { fg: (_color: string, value: string) => value, bold: (value: string) => value },
+        undefined,
+        () => {},
+      );
+      capture = options.onHandle;
+      return new Promise(() => {});
+    };
+    await h.handlers.session_start({}, ctx);
+    await h.commands["developer-board"].handler("focus", ctx);
+    const calls: string[] = [];
+    capture?.({ hide() {}, setHidden() {}, focus() { calls.push("focus"); }, unfocus() {}, isHidden: () => false, isFocused: () => false });
+    assert.deepEqual(calls, ["focus"]);
+    await h.events["subagent:async-started"]?.({ runId: "current", agent: "reviewer", taskPreview: "review", timestamp: 10 });
+    await h.events["subagent:control-event"]?.({ runId: "current", agent: "reviewer", message: "older control", timestamp: 11 });
+    await h.events["subagent:control-event"]?.({ runId: "current", agent: "reviewer", message: "newest control", timestamp: 12 });
+    await h.events["subagent:control-event"]?.({ runId: "current", agent: "reviewer", message: "older control", timestamp: 11 });
+    await h.events["subagent:control-event"]?.({ runId: "other", agent: "other", message: "other run", timestamp: 99 });
+    await h.events["subagent:control-event"]?.({ runId: "foreign", agent: "other", message: "UNOWNED-EVENT", timestamp: 100 });
+    const rendered = component?.render(60).join("\n") ?? "";
+    assert.match(rendered, /newest control/);
+    assert.equal(rendered.includes("older control"), false);
+    assert.match(rendered, /other run/);
+    assert.doesNotMatch(rendered, /UNOWNED-EVENT/);
+    await h.handlers.session_shutdown({}, ctx);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("dashboard event subscriptions stay extension-bound and ignore closed sessions", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-events-"));
+  try {
+    await ownNativeRuns(cwd, SESSION, ["one", "two"]);
+    const h = harness();
+    const ctx = context(cwd, "tui", []);
+    let renders = 0;
+    (ctx.ui as any).custom = (factory: any, options: any) => {
+      factory(
+        { terminal: { columns: 140, rows: 30 }, requestRender() { renders += 1; } },
+        { fg: (_color: string, value: string) => value, bold: (value: string) => value }, undefined, () => {},
+      );
+      options.onHandle({ hide() {}, setHidden() {}, focus() {}, unfocus() {}, isHidden: () => false, isFocused: () => false });
+      return new Promise(() => {});
+    };
+    await h.handlers.session_start({}, ctx);
+    await h.events["subagent:async-started"]?.({ runId: "one", agent: "a", taskPreview: "first" });
+    const afterFirst = renders;
+    await h.handlers.session_shutdown({}, ctx);
+    await h.events["subagent:async-started"]?.({ runId: "one", agent: "a", taskPreview: "ignored" });
+    assert.equal(renders, afterFirst);
+    await h.handlers.session_start({}, ctx);
+    const beforeSecondEvent = renders;
+    await h.events["subagent:async-started"]?.({ runId: "two", agent: "b", taskPreview: "second" });
+    assert.equal(renders, beforeSecondEvent + 1);
+    await h.handlers.session_shutdown({}, ctx);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("dashboards isolate managers sharing one durable session and survive another manager shutdown", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-live-id-"));
+  try {
+    const h = harness();
+    const callsA: string[] = [];
+    const callsB: string[] = [];
+    const ctxA = context(cwd, "tui", callsA, [], "/tmp/dashboard-shared.jsonl");
+    const ctxB = context(cwd, "tui", callsB, [], "/tmp/dashboard-shared.jsonl");
+    const freshCtxB = { ...ctxB, sessionManager: ctxB.sessionManager };
+    (ctxA.ui as any).custom = () => {
+      callsA.push("custom-a");
+      return new Promise(() => undefined);
+    };
+    (ctxB.ui as any).custom = () => {
+      callsB.push("custom-b");
+      return new Promise(() => undefined);
+    };
+    (freshCtxB.ui as any).custom = (ctxB.ui as any).custom;
+
+    await h.handlers.session_start({}, ctxA);
+    await h.handlers.session_start({}, ctxB);
+    assert.equal(callsA.filter((call) => call === "custom-a").length, 1);
+    assert.equal(callsB.filter((call) => call === "custom-b").length, 1);
+
+    await h.handlers.session_shutdown({}, ctxA);
+    await h.handlers.session_start({}, freshCtxB);
+    assert.equal(
+      callsB.filter((call) => call === "custom-b").length,
+      1,
+      "a fresh context for B must reuse B's manager-owned dashboard",
+    );
+    await h.handlers.session_shutdown({}, freshCtxB);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("one live manager retires its prior workspace dashboard and transient state", async () => {
+  const cwdA = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-workspace-a-"));
+  const cwdB = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-workspace-b-"));
+  const session = "/tmp/dashboard-workspace-switch.jsonl";
+  try {
+    await ownNativeRuns(cwdA, session, ["run-a"]);
+    await ownNativeRuns(cwdB, session, ["run-b"]);
+    const h = harness();
+    const ctxA = context(cwdA, "tui", [], [], session);
+    const ctxB = context(cwdB, "tui", [], [], session);
+    ctxB.sessionManager = ctxA.sessionManager;
+    let componentA: { render(width: number): string[] } | undefined;
+    let componentB: { render(width: number): string[] } | undefined;
+    let hiddenA = 0;
+    const mount = (
+      ctx: ReturnType<typeof context>,
+      capture: (component: { render(width: number): string[] }) => void,
+      onHide: () => void,
+    ) => {
+      (ctx.ui as any).custom = (factory: any, options: any) => {
+        capture(
+          factory(
+            { terminal: { columns: 140, rows: 30 }, requestRender() {} },
+            {
+              fg: (_color: string, value: string) => value,
+              bold: (value: string) => value,
+            },
+            undefined,
+            () => {},
+          ),
+        );
+        options.onHandle({
+          hide: onHide,
+          setHidden() {},
+          focus() {},
+          unfocus() {},
+          isHidden: () => false,
+          isFocused: () => false,
+        });
+        return new Promise(() => {});
+      };
+    };
+    mount(ctxA, (component) => (componentA = component), () => {
+      hiddenA += 1;
+    });
+    mount(ctxB, (component) => (componentB = component), () => {});
+
+    await h.handlers.session_start({}, ctxA);
+    await h.events["subagent:async-started"]?.({
+      runId: "run-a",
+      agent: "writer-a",
+      taskPreview: "WORKSPACE-A-TRANSIENT",
+    });
+    assert.match(componentA?.render(60).join("\n") ?? "", /WORKSPACE-A-TRANSIENT/);
+
+    await h.handlers.session_start({}, ctxB);
+    assert.equal(hiddenA, 1, "switching workspaces must retire the prior overlay");
+    assert.ok(componentB, "the new workspace must mount its own dashboard");
+    assert.doesNotMatch(
+      componentB?.render(60).join("\n") ?? "",
+      /WORKSPACE-A-TRANSIENT/,
+    );
+    await h.handlers.session_shutdown({}, ctxB);
+  } finally {
+    await rm(cwdA, { recursive: true, force: true });
+    await rm(cwdB, { recursive: true, force: true });
+  }
+});
+
+test("a delayed native ownership read cannot update a dashboard retired by workspace rebind", async () => {
+  const cwdA = await mkdtemp(
+    join(tmpdir(), "pi-developer-dashboard-stale-route-a-"),
+  );
+  const cwdB = await mkdtemp(
+    join(tmpdir(), "pi-developer-dashboard-stale-route-b-"),
+  );
+  const session = "/tmp/dashboard-stale-route.jsonl";
+  try {
+    await ownNativeRuns(cwdA, session, ["delayed-run"]);
+    await ownNativeRuns(cwdB, session, ["current-run"]);
+    let releaseRead = () => {};
+    let markReadStarted = () => {};
+    const readStarted = new Promise<void>((resolveReadStarted) => {
+      markReadStarted = resolveReadStarted;
+    });
+    const readRelease = new Promise<void>((resolveReadRelease) => {
+      releaseRead = resolveReadRelease;
+    });
+    const h = harness({
+      async readGoalChecklist(workspace, currentSession) {
+        markReadStarted();
+        await readRelease;
+        return readGoalChecklist(workspace, currentSession);
+      },
+    });
+    const ctxA = context(cwdA, "tui", [], [], session);
+    const ctxB = context(cwdB, "tui", [], [], session);
+    ctxB.sessionManager = ctxA.sessionManager;
+    let componentA: { render(width: number): string[] } | undefined;
+    let componentB: { render(width: number): string[] } | undefined;
+    const mount = (
+      ctx: ReturnType<typeof context>,
+      capture: (component: { render(width: number): string[] }) => void,
+    ) => {
+      (ctx.ui as any).custom = (factory: any, options: any) => {
+        capture(
+          factory(
+            { terminal: { columns: 140, rows: 30 }, requestRender() {} },
+            {
+              fg: (_color: string, value: string) => value,
+              bold: (value: string) => value,
+            },
+            undefined,
+            () => {},
+          ),
+        );
+        options.onHandle({
+          hide() {},
+          setHidden() {},
+          focus() {},
+          unfocus() {},
+          isHidden: () => false,
+          isFocused: () => false,
+        });
+        return new Promise(() => {});
+      };
+    };
+    mount(ctxA, (component) => (componentA = component));
+    mount(ctxB, (component) => (componentB = component));
+    await h.handlers.session_start({}, ctxA);
+
+    const pendingRoute = h.events["subagent:async-started"]?.({
+      runId: "delayed-run",
+      agent: "writer",
+      taskPreview: "STALE-DASHBOARD-UPDATE",
+    });
+    await readStarted;
+    await h.handlers.session_start({}, ctxB);
+    releaseRead();
+    await pendingRoute;
+
+    assert.doesNotMatch(
+      componentA?.render(60).join("\n") ?? "",
+      /STALE-DASHBOARD-UPDATE/,
+    );
+    assert.doesNotMatch(
+      componentB?.render(60).join("\n") ?? "",
+      /STALE-DASHBOARD-UPDATE/,
+    );
+    await h.handlers.session_shutdown({}, ctxB);
+  } finally {
+    await rm(cwdA, { recursive: true, force: true });
+    await rm(cwdB, { recursive: true, force: true });
+  }
+});
+
+test("one board extension keeps session dashboards and native ownership isolated", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-sessions-"));
+  const otherWorkspace = await mkdtemp(
+    join(tmpdir(), "pi-developer-dashboard-other-workspace-"),
+  );
+  const sessionA = "/tmp/pi-developer-dashboard-a.jsonl";
+  const sessionB = "/tmp/pi-developer-dashboard-b.jsonl";
+  const sessionC = "/tmp/pi-developer-dashboard-c.jsonl";
+  try {
+    const sharedWorkspace = await realpath(cwd);
+    await writeNewGoal(cwd, "Session A board", sessionA);
+    await writeNewGoal(cwd, "Session B board", sessionB);
+    await writeNewGoal(otherWorkspace, "Session C board", sessionC);
+    for (const session of [sessionA, sessionB])
+      await updateGoalChecklist(
+        cwd,
+        0,
+        (current) => ({
+          ...current,
+          revision: 1,
+          lanes: [
+            {
+              taskId: `task-${session === sessionA ? "a" : "b"}`,
+              nativeRunId: "duplicate-run",
+              agent: "reviewer",
+              authority: "read-only",
+              state: "running",
+              attempt: 1,
+              retryCap: 2,
+              recoveryHistory: [],
+              eventKeys: [],
+            },
+            ...(session === sessionA
+              ? [
+                  {
+                    taskId: "task-a-unique",
+                    nativeRunId: "run-a",
+                    agent: "worker",
+                    authority: "writer" as const,
+                    state: "running" as const,
+                    attempt: 1,
+                    retryCap: 2,
+                    recoveryHistory: [],
+                    eventKeys: [],
+                  },
+                ]
+              : []),
+            ...(session === sessionB
+              ? [
+                  {
+                    taskId: "task-b-unique",
+                    nativeRunId: "run-b",
+                    agent: "worker",
+                    authority: "writer" as const,
+                    state: "running" as const,
+                    attempt: 1,
+                    retryCap: 2,
+                    recoveryHistory: [],
+                    eventKeys: [],
+                  },
+                ]
+              : []),
+          ],
+        }),
+        session,
+      );
+    await updateGoalChecklist(
+      otherWorkspace,
+      0,
+      (current) => ({
+        ...current,
+        revision: 1,
+        lanes: [
+          {
+            taskId: "task-c-unique",
+            nativeRunId: "run-c",
+            agent: "worker",
+            authority: "writer",
+            state: "running",
+            attempt: 1,
+            retryCap: 2,
+            recoveryHistory: [],
+            eventKeys: [],
+          },
+        ],
+      }),
+      sessionC,
+    );
+
+    const h = harness();
+    const callsA: string[] = [];
+    const callsB: string[] = [];
+    const ctxA = context(cwd, "tui", callsA, [], sessionA);
+    const ctxB = context(cwd, "tui", callsB, [], sessionB);
+    const ctxC = context(otherWorkspace, "tui", [], [], sessionC);
+    let componentA: { render(width: number): string[] } | undefined;
+    let componentB: { render(width: number): string[] } | undefined;
+    let componentC: { render(width: number): string[] } | undefined;
+    const handleCallsA: string[] = [];
+    const handleCallsB: string[] = [];
+    const mount = (
+      ctx: ReturnType<typeof context>,
+      capture: (component: { render(width: number): string[] }) => void,
+      handleCalls: string[],
+    ) => {
+      (ctx.ui as any).custom = (factory: any, options: any) => {
+        capture(
+          factory(
+            { terminal: { columns: 140, rows: 30 }, requestRender() {} },
+            {
+              fg: (_color: string, value: string) => value,
+              bold: (value: string) => value,
+            },
+            undefined,
+            () => {},
+          ),
+        );
+        options.onHandle({
+          hide() {
+            handleCalls.push("hide");
+          },
+          setHidden() {},
+          focus() {},
+          unfocus() {},
+          isHidden: () => false,
+          isFocused: () => false,
+        });
+        return new Promise(() => {});
+      };
+    };
+    mount(ctxA, (component) => (componentA = component), handleCallsA);
+    mount(ctxB, (component) => (componentB = component), handleCallsB);
+    mount(ctxC, (component) => (componentC = component), []);
+
+    await h.handlers.session_start({}, ctxA);
+    await h.handlers.session_start({}, ctxB);
+    await h.handlers.session_start({}, ctxC);
+    assert.deepEqual(handleCallsA, [], "starting B must not tear down A");
+
+    await h.events["subagent:async-started"]?.({
+      runId: "run-b",
+      sessionId: sessionB,
+      agent: "worker",
+      taskPreview: "B-only native work",
+    });
+    assert.doesNotMatch(componentA?.render(60).join("\n") ?? "", /B-only native work/);
+    assert.match(componentB?.render(60).join("\n") ?? "", /B-only native work/);
+
+    await h.events["subagent:control-event"]?.({
+      runId: "run-a",
+      sessionId: sessionA,
+      workspace: sharedWorkspace,
+      agent: "worker",
+      message: "GOOD-SHARED-A",
+    });
+    assert.match(componentA?.render(60).join("\n") ?? "", /GOOD-SHARED-A/);
+    assert.doesNotMatch(componentB?.render(60).join("\n") ?? "", /GOOD-SHARED-A/);
+
+    await h.events["subagent:control-event"]?.({
+      runId: "run-a",
+      sessionId: sessionA,
+      agent: "worker",
+      message: "TOP-A-ONLY",
+      modelContent: {
+        runId: "run-b",
+        agent: "nested-b",
+        taskPreview: "NESTED-B-MODEL-CONTENT",
+      },
+    });
+    assert.match(componentA?.render(60).join("\n") ?? "", /TOP-A-ONLY/);
+    assert.doesNotMatch(
+      `${componentA?.render(60).join("\n")}\n${componentB?.render(60).join("\n")}`,
+      /NESTED-B-MODEL-CONTENT|nested-b/,
+    );
+
+    await h.events["subagent:control-event"]?.({
+      runId: "run-a",
+      sessionId: sessionA,
+      agent: "worker",
+      message: "TOP-A-WITH-AGGREGATE",
+      results: [
+        {
+          runId: "run-b",
+          sessionId: sessionB,
+          agent: "nested-b",
+          message: "BAD-NESTED-OWNER",
+        },
+      ],
+    });
+    assert.doesNotMatch(
+      `${componentA?.render(60).join("\n")}\n${componentB?.render(60).join("\n")}`,
+      /BAD-NESTED-OWNER/,
+    );
+
+    await h.events["subagent:control-event"]?.({
+      runId: "run-a",
+      sessionId: sessionB,
+      agent: "worker",
+      message: "contradictory ownership must fail closed",
+    });
+    assert.doesNotMatch(
+      `${componentA?.render(60).join("\n")}\n${componentB?.render(60).join("\n")}`,
+      /contradictory ownership must fail closed/,
+    );
+
+    await h.events["subagent:control-event"]?.({
+      runId: "run-a",
+      sessionId: sessionA,
+      ownerSessionId: sessionB,
+      agent: "worker",
+      message: "BAD-SESSION",
+    });
+    const allBoards = () =>
+      `${componentA?.render(60).join("\n")}\n${componentB?.render(60).join("\n")}\n${componentC?.render(60).join("\n")}`;
+    assert.doesNotMatch(allBoards(), /BAD-SESSION/);
+    await h.events["subagent:control-event"]?.({
+      runId: "run-a",
+      sessionId: sessionA,
+      workspace: otherWorkspace,
+      agent: "worker",
+      message: "BAD-WORKSPACE",
+    });
+    assert.doesNotMatch(allBoards(), /BAD-WORKSPACE/);
+
+    await h.events["subagent:control-event"]?.({
+      runId: "duplicate-run",
+      agent: "reviewer",
+      message: "ambiguous must fail closed",
+    });
+    assert.doesNotMatch(
+      `${componentA?.render(60).join("\n")}\n${componentB?.render(60).join("\n")}`,
+      /ambiguous must fail closed/,
+    );
+
+    await h.handlers.session_shutdown({}, ctxA);
+    assert.deepEqual(handleCallsA, ["hide"]);
+    assert.deepEqual(handleCallsB, []);
+    await h.events["subagent:async-complete"]?.({
+      runId: "run-b",
+      sessionId: sessionB,
+      agent: "worker",
+      taskPreview: "B survives A shutdown",
+      ok: true,
+    });
+    assert.match(componentB?.render(60).join("\n") ?? "", /B survives A shutdown/);
+    await h.handlers.session_shutdown({}, ctxB);
+    await h.handlers.session_shutdown({}, ctxC);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+    await rm(otherWorkspace, { recursive: true, force: true });
   }
 });
 
@@ -573,6 +1426,40 @@ test("persistent dashboard catches startup rejection and permits a later startup
       calls.filter((call) => call.startsWith("custom:")),
       ["custom:reject", "custom:retry"],
     );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("startup recovery failure renders blocked dashboard state", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-dashboard-blocked-"));
+  try {
+    const path = taskLedgerPath(cwd, SESSION);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, "{not valid JSON");
+    const h = harness();
+    const calls: string[] = [];
+    const ctx = context(cwd, "tui", calls);
+    let component: { render(width: number): string[] } | undefined;
+    (ctx.ui as any).custom = (factory: any) => {
+      component = factory(
+        { terminal: { columns: 140, rows: 30 }, requestRender() {} },
+        {
+          fg: (_color: string, value: string) => value,
+          bold: (value: string) => value,
+        },
+        undefined,
+        () => {},
+      );
+      return new Promise(() => {});
+    };
+    await h.handlers.session_start({}, ctx);
+    const rendered = component?.render(42) ?? [];
+    assert.ok(rendered.some((line) => line.includes("STATE BLOCKED")));
+    assert.ok(rendered.some((line) => line.includes("Task state blocked")));
+    assert.equal(rendered.some((line) => line.includes("Goal blocked")), false);
+    assert.equal(rendered.some((line) => line.includes("Goal idle")), false);
+    assert.ok(calls.some((line) => line.includes("state blocked")));
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -691,6 +1578,30 @@ test("forged workspace bindings block board mutations outside a canonical Git ro
   }
 });
 
+test("Developer Board ignores an active goal owned by another session", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-developer-board-session-isolation-"));
+  const owner = "/tmp/pi-developer-board-owner.jsonl";
+  const observer = "/tmp/pi-developer-board-observer.jsonl";
+  const originalWrite = process.stdout.write;
+  let printed = "";
+  try {
+    await writeNewGoal(cwd, "Owner session active goal", owner);
+    const h = harness();
+    const observerContext = context(cwd, "print", [], [], observer);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      printed += String(chunk);
+      return true;
+    }) as typeof process.stdout.write;
+    await h.handlers.session_start({}, observerContext);
+    await h.commands["developer-board"].handler("status", observerContext);
+    assert.match(printed, /No active goal|Planning work/);
+    assert.doesNotMatch(printed, /Owner session active goal|foreign|blocked/i);
+  } finally {
+    process.stdout.write = originalWrite;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("print board commands emit visible session output instead of no-op notifications", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "pi-developer-board-print-"));
   const originalWrite = process.stdout.write;
@@ -706,7 +1617,7 @@ test("print board commands emit visible session output instead of no-op notifica
       context(cwd, "print", []),
     );
     assert.equal(h.outputs.length, 0);
-    assert.match(printed, /Planning work/);
+    assert.match(printed, /No active goal or tracked ledger tasks/);
   } finally {
     process.stdout.write = originalWrite;
     await rm(cwd, { recursive: true, force: true });
@@ -721,7 +1632,7 @@ test("RPC/text board fallback never invokes custom TUI and tool results stay str
     const ctx = context(cwd, "rpc", calls);
     await h.commands["developer-board"].handler("open", ctx);
     assert.equal(calls.includes("custom"), false);
-    assert.ok(calls.some((call) => /Planning work/.test(call)));
+    assert.ok(calls.some((call) => /No active goal or tracked ledger tasks/.test(call)));
 
     const queued = (await h.tools.developer_board.execute(
       "queue",
@@ -740,7 +1651,7 @@ test("RPC/text board fallback never invokes custom TUI and tool results stay str
     };
     assert.equal(queued.details.item.id, "board-task");
     assert.equal(queued.details.item.modeLabel, "Track as work");
-    assert.match(queued.details.summary, /0 of 1 required tasks proven \(0%\)/);
+    assert.match(queued.details.summary, /1 tracked ledger task; no active goal/);
 
     const listed = (await h.tools.developer_board.execute(
       "list",
@@ -755,7 +1666,7 @@ test("RPC/text board fallback never invokes custom TUI and tool results stay str
       listed.details.items.map((entry) => entry.id),
       ["board-task"],
     );
-    assert.equal(listed.details.progress.total, 1);
+    assert.deepEqual(listed.details.progress, { proven: 0, total: 0 });
 
     await h.tools.developer_board.execute(
       "queue-dependency-root",

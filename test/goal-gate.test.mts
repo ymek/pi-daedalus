@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import conductorExtension from "../extensions/conductor/index.ts";
-import goalExtension from "../extensions/goal/index.ts";
+import goalExtension, {
+  freshSourceCommitCheck,
+  sourceFingerprint,
+} from "../extensions/goal/index.ts";
 import {
   CONDUCTOR_NATIVE_RECEIPT_EVENT,
   extractGoalSection,
   goalIdentity,
   goalStatePath,
+  liveSessionCapability,
+  liveSessionIdentity,
   parseGoalFrontmatter,
 } from "../extensions/shared/continuation.ts";
 import {
@@ -26,6 +31,7 @@ import {
   updateGoalFields,
   writeNewGoal,
 } from "../extensions/goal/state.ts";
+import { enqueueTaskItem } from "../extensions/shared/task-manager.ts";
 
 type Tool = { execute: (...args: any[]) => Promise<any> };
 type Handler = (...args: any[]) => any;
@@ -44,7 +50,9 @@ function harness() {
       return () => current.delete(handler);
     },
     emit(name: string, value: unknown) {
-      for (const handler of eventHandlers.get(name) ?? []) handler(value);
+      return Promise.all(
+        [...(eventHandlers.get(name) ?? [])].map((handler) => handler(value)),
+      );
     },
   };
   goalExtension({
@@ -59,7 +67,14 @@ function harness() {
     sendUserMessage() {},
     events,
   } as never);
-  return { tools, handlers, events };
+  return {
+    tools,
+    handlers,
+    events,
+    listenerCount(name: string) {
+      return eventHandlers.get(name)?.size ?? 0;
+    },
+  };
 }
 
 function persistedGoalId(cwd: string): string {
@@ -151,6 +166,36 @@ async function artifact(cwd: string, stem: string, content = stem) {
   return { path: relative(cwd, path), digest };
 }
 
+async function persistNativeReceipt(
+  cwd: string,
+  currentSession: string,
+  eventKey: string,
+  status: "complete" | "failed",
+  runIds: readonly string[],
+): Promise<void> {
+  const checklist = await readGoalChecklist(cwd, currentSession);
+  await updateGoalChecklist(cwd, checklist.revision, (current) => ({
+    ...current,
+    revision: current.revision + 1,
+    lanes: [
+      ...current.lanes.filter((lane) => !runIds.includes(lane.nativeRunId)),
+      ...runIds.map((runId) => ({
+        taskId: `receipt-${runId}`,
+        nativeRunId: runId,
+        agent: "native-test-agent",
+        authority: "read-only" as const,
+        state: status === "complete" ? "terminal" as const : "failed" as const,
+        attempt: 1,
+        retryCap: 1,
+        recoveryHistory: [],
+        eventKeys: [eventKey],
+        nativeReceiptStatus: status,
+        nativeReceiptEventKey: eventKey,
+      })),
+    ],
+  }), currentSession);
+}
+
 async function gate(tool: Tool, input: Record<string, unknown>, cwd: string) {
   return tool.execute("gate", input, undefined, undefined, ctx(cwd));
 }
@@ -177,7 +222,8 @@ test("published goal gate schema matches persisted task constraints", async () =
     "boundaries",
     "blockedStop",
   ]);
-  assert.equal(schema.required.includes("expectedRevision"), true);
+  assert.equal(schema.required.includes("expectedRevision"), false);
+  assert.equal(schema.properties.evidence.items.properties.content.minLength, 1);
 });
 
 test("contract_ready atomically persists the supplied intake contract", async () => {
@@ -222,6 +268,44 @@ test("contract_ready atomically persists the supplied intake contract", async ()
       extractGoalSection(snapshot.text, "Blocked stop"),
       "Stop only when a required permission has no safe local substitute.",
     );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("missing deterministic artifact prerequisites return a structured actionable outcome", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-missing-evidence-"));
+  try {
+    await writeNewGoal(cwd, "Bounded work", GOAL_SESSION);
+    await completeContract(cwd);
+    const tool = harness().tools.goal_gate;
+    await gate(tool, { action: "contract_ready", summary: "ready" }, cwd);
+    const result = await gate(tool, { action: "research_ready", summary: "no bytes" }, cwd) as {
+      details: { status: string; prerequisites: Array<{ code: string }> };
+    };
+    assert.equal(result.details.status, "needs_action");
+    assert.deepEqual(result.details.prerequisites.map((item) => item.code), ["artifact.missing"]);
+    assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).phase, "research");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("research gate derives revision and materializes supplied inline evidence", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-inline-evidence-"));
+  try {
+    await writeNewGoal(cwd, "Bounded work", GOAL_SESSION);
+    await completeContract(cwd);
+    const tool = harness().tools.goal_gate;
+    await gate(tool, { action: "contract_ready", summary: "ready" }, cwd);
+    const result = await gate(tool, {
+      action: "research_ready",
+      summary: "research supplied as bytes",
+      evidence: [{ summary: "research", content: "inspected local implementation" }],
+    }, cwd) as { details: { phase: string } };
+    assert.equal(result.details.phase, "plan");
+    const artifacts = await readdir(join(dirname(goalStatePath(cwd, GOAL_SESSION)), "artifacts"));
+    assert.match(artifacts[0]!, /^research-[0-9a-f]{64}\.md$/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -456,7 +540,7 @@ test("council and review identities require completed native receipts", async ()
   }
 });
 
-test("same-turn completed native receipts satisfy the prompt gate before session persistence", async () => {
+test("live native receipts require an exact durable lane before prompt acceptance", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "goal-live-native-receipt-"));
   try {
     const goal = await writeNewGoal(cwd, "Accept live same-turn run IDs", GOAL_SESSION);
@@ -467,31 +551,80 @@ test("same-turn completed native receipts satisfy the prompt gate before session
     const engineering = await artifact(cwd, "live-engineering");
     const critique = await artifact(cwd, "live-critique");
     const prompt = await artifact(cwd, "live-task-prompt");
-    h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
+    const liveReceipt = {
       sessionId: GOAL_SESSION,
       goalId: persistedGoalId(cwd),
+      workspace: cwd,
       status: "complete",
       eventKey: "native:live-complete",
       runIds: ["live-domain-run", "live-engineering-run"],
-    });
+    };
+    h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, liveReceipt);
 
-    await tool.execute(
-      "gate",
-      {
-        action: "prompts_ready",
-        summary: "same-turn native runs completed",
-        expectedRevision: 2,
-        evidence: [
-          { summary: "domain", kind: "domain-prompt", reviewer: "domain-genius", runId: "live-domain-run", artifact: domain.path, digest: domain.digest },
-          { summary: "engineering", kind: "engineering-prompt", reviewer: "prompt-engineering-expert", runId: "live-engineering-run", artifact: engineering.path, digest: engineering.digest },
-          { summary: "critique", kind: "prompt-critique", artifact: critique.path, digest: critique.digest },
-          { summary: "prompt", kind: "task-prompt", artifact: prompt.path, digest: prompt.digest },
-        ],
-      },
-      undefined,
-      undefined,
-      ctx(cwd, false),
+    const input = {
+      action: "prompts_ready",
+      summary: "same-turn native runs completed",
+      expectedRevision: 2,
+      evidence: [
+        { summary: "domain", kind: "domain-prompt", reviewer: "domain-genius", runId: "live-domain-run", artifact: domain.path, digest: domain.digest },
+        { summary: "engineering", kind: "engineering-prompt", reviewer: "prompt-engineering-expert", runId: "live-engineering-run", artifact: engineering.path, digest: engineering.digest },
+        { summary: "critique", kind: "prompt-critique", artifact: critique.path, digest: critique.digest },
+        { summary: "prompt", kind: "task-prompt", artifact: prompt.path, digest: prompt.digest },
+      ],
+    };
+    await assert.rejects(
+      tool.execute("gate", input, undefined, undefined, ctx(cwd, false)),
+      /completed native/,
     );
+    const conductorTools: Record<string, Tool> = {};
+    const conductorHandlers: Record<string, Handler> = {};
+    conductorExtension({
+      registerCommand() {},
+      registerTool(tool: { name: string } & Tool) {
+        conductorTools[tool.name] = tool;
+      },
+      on(name: string, handler: Handler) {
+        conductorHandlers[name] = handler;
+      },
+      appendEntry() {},
+      events: h.events,
+      sendMessage() {},
+    } as never);
+    const runtimeCtx = ctx(cwd, false);
+    for (const [index, runId] of liveReceipt.runIds.entries()) {
+      const added = await conductorTools.conductor.execute(
+        `live-add-${index}`,
+        { action: "add_task", text: `live receipt ${index}`, allowedPaths: ["src/**"] },
+        undefined,
+        undefined,
+        runtimeCtx,
+      );
+      await conductorTools.conductor.execute(
+        `live-start-${index}`,
+        {
+          action: "lane_event",
+          taskId: added.details.taskId,
+          eventKey: `live-start-${index}`,
+          eventType: "started",
+          nativeRunId: runId,
+          agent: index === 0 ? "domain-genius" : "prompt-engineering-expert",
+          authority: "read-only",
+        },
+        undefined,
+        undefined,
+        runtimeCtx,
+      );
+    }
+    await conductorHandlers.session_start({}, runtimeCtx);
+    for (const runId of liveReceipt.runIds)
+      await h.events.emit("subagent:async-complete", {
+        sessionId: GOAL_SESSION,
+        runId,
+        ok: true,
+        cwd,
+      });
+    input.expectedRevision = (await readGoalSnapshot(cwd, GOAL_SESSION)).revision;
+    await tool.execute("gate", input, undefined, undefined, ctx(cwd, false));
     assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).phase, "plan");
   } finally {
     await rm(cwd, { recursive: true, force: true });
@@ -512,13 +645,37 @@ test("a same-turn failed receipt revokes prior completion before prompt gating",
     h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
       sessionId: GOAL_SESSION,
       goalId: persistedGoalId(cwd),
+      workspace: cwd,
       status: "complete",
       eventKey: "native:revoked-complete",
       runIds: ["revoked-domain-run", "revoked-engineering-run"],
     });
+    await persistNativeReceipt(
+      cwd,
+      GOAL_SESSION,
+      "native:revoked-complete",
+      "complete",
+      ["revoked-domain-run", "revoked-engineering-run"],
+    );
     h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
       sessionId: GOAL_SESSION,
       goalId: persistedGoalId(cwd),
+      workspace: cwd,
+      status: "complete",
+      eventKey: "native:revoked-complete",
+      runIds: ["revoked-domain-run", "revoked-engineering-run"],
+    });
+    await persistNativeReceipt(
+      cwd,
+      GOAL_SESSION,
+      "native:revoked-failed",
+      "failed",
+      ["revoked-engineering-run"],
+    );
+    h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
+      sessionId: GOAL_SESSION,
+      goalId: persistedGoalId(cwd),
+      workspace: cwd,
       status: "failed",
       eventKey: "native:revoked-failed",
       runIds: ["revoked-engineering-run"],
@@ -559,9 +716,31 @@ test("same-turn failure overrides a previously persisted completion", async () =
     const engineering = await artifact(cwd, "override-engineering");
     const critique = await artifact(cwd, "override-critique");
     const prompt = await artifact(cwd, "override-task-prompt");
+    const gateContext = ctx(cwd, true);
+    const liveCapability = liveSessionCapability(gateContext as never);
     h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
       sessionId: GOAL_SESSION,
+      liveSessionId: liveSessionIdentity(gateContext as never),
+      liveSessionCapability: liveCapability,
       goalId: persistedGoalId(cwd),
+      workspace: cwd,
+      status: "failed",
+      eventKey: "native:override-failed",
+      runIds: ["run-prompt"],
+    });
+    await persistNativeReceipt(
+      cwd,
+      GOAL_SESSION,
+      "native:override-failed",
+      "failed",
+      ["run-prompt"],
+    );
+    h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
+      sessionId: GOAL_SESSION,
+      liveSessionId: liveSessionIdentity(gateContext as never),
+      liveSessionCapability: liveCapability,
+      goalId: persistedGoalId(cwd),
+      workspace: cwd,
       status: "failed",
       eventKey: "native:override-failed",
       runIds: ["run-prompt"],
@@ -583,7 +762,7 @@ test("same-turn failure overrides a previously persisted completion", async () =
         },
         undefined,
         undefined,
-        ctx(cwd, true),
+        gateContext,
       ),
       /completed native/,
     );
@@ -853,7 +1032,7 @@ test("execute-phase delegation requires the immutable task prompt receipt", asyn
   }
 });
 
-test("approved goal mutations stay inside task-owned paths", async () => {
+test("active goal mutations are not workflow-blocked by allowedPaths", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "goal-scope-"));
   try {
     const goal = await writeNewGoal(cwd, "Enforce owned paths", GOAL_SESSION);
@@ -871,31 +1050,31 @@ test("approved goal mutations stay inside task-owned paths", async () => {
       ctx(cwd),
     );
     assert.equal(allowed, undefined);
-    const blocked = await h.handlers.tool_call(
+    const outsidePlan = await h.handlers.tool_call(
       { toolName: "edit", toolCallId: "blocked", input: { path: "README.md" } },
       ctx(cwd),
     );
-    assert.match(blocked.reason, /does not own mutation path/);
+    assert.equal(outsidePlan, undefined);
     const astAllowed = await h.handlers.tool_call(
       { toolName: "ast_grep_replace", toolCallId: "ast-allowed", input: { path: "src/app.ts" } },
       ctx(cwd),
     );
     assert.equal(astAllowed, undefined);
-    const astBlocked = await h.handlers.tool_call(
+    const astOutsidePlan = await h.handlers.tool_call(
       { toolName: "ast_grep_replace", toolCallId: "ast-blocked", input: { path: "README.md" } },
       ctx(cwd),
     );
-    assert.match(astBlocked.reason, /does not own mutation path/);
+    assert.equal(astOutsidePlan, undefined);
     const renameAllowed = await h.handlers.tool_call(
       { toolName: "lsp_navigation", toolCallId: "rename-allowed", input: { operation: "rename", path: "src/app.ts" } },
       ctx(cwd),
     );
     assert.equal(renameAllowed, undefined);
-    const renameBlocked = await h.handlers.tool_call(
+    const renameOutsidePlan = await h.handlers.tool_call(
       { toolName: "lsp_navigation", toolCallId: "rename-blocked", input: { operation: "rename", path: "README.md" } },
       ctx(cwd),
     );
-    assert.match(renameBlocked.reason, /does not own mutation path/);
+    assert.equal(renameOutsidePlan, undefined);
     const navigation = await h.handlers.tool_call(
       { toolName: "lsp_navigation", toolCallId: "hover", input: { operation: "hover", path: "README.md" } },
       ctx(cwd),
@@ -935,27 +1114,28 @@ test("editing an already-untracked source file invalidates evidence again", asyn
     ], GOAL_SESSION);
     await updateGoalFields(cwd, goal.revision, { phase: "execute", plan_approved: true, checklist_revision: tasks.revision }, GOAL_SESSION);
     const h = harness();
+    const context = ctx(cwd);
     await h.handlers.tool_call(
       { toolName: "write", toolCallId: "create", input: { path: "new.txt" } },
-      ctx(cwd),
+      context,
     );
     await writeFile(join(cwd, "new.txt"), "first\n");
-    await h.handlers.tool_result({ toolCallId: "create", isError: false }, ctx(cwd));
+    await h.handlers.tool_result({ toolCallId: "create", isError: false }, context);
     assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision, "1");
     await h.handlers.tool_call(
       { toolName: "edit", toolCallId: "edit", input: { path: "new.txt" } },
-      ctx(cwd),
+      context,
     );
     await writeFile(join(cwd, "new.txt"), "second\n");
-    await h.handlers.tool_result({ toolCallId: "edit", isError: false }, ctx(cwd));
+    await h.handlers.tool_result({ toolCallId: "edit", isError: false }, context);
     assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision, "2");
     await writeFile(join(cwd, "new.txt"), Buffer.alloc(17 * 1024 * 1024, 1));
     await h.handlers.tool_call(
       { toolName: "edit", toolCallId: "large", input: { path: "new.txt" } },
-      ctx(cwd),
+      context,
     );
     await writeFile(join(cwd, "new.txt"), Buffer.alloc(17 * 1024 * 1024, 2));
-    await h.handlers.tool_result({ toolCallId: "large", isError: false }, ctx(cwd));
+    await h.handlers.tool_result({ toolCallId: "large", isError: false }, context);
     assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision, "3");
   } finally {
     await rm(cwd, { recursive: true, force: true });
@@ -1009,14 +1189,15 @@ test("a defect repair during double-check rolls back to fresh execution proof", 
       GOAL_SESSION,
     );
     const h = harness();
+    const context = ctx(cwd);
     await h.handlers.tool_call(
       { toolName: "edit", toolCallId: "repair", input: { path: "tracked.txt" } },
-      ctx(cwd),
+      context,
     );
     await writeFile(join(cwd, "tracked.txt"), "after\n");
     await h.handlers.tool_result(
       { toolCallId: "repair", isError: true },
-      ctx(cwd),
+      context,
     );
     const repaired = await readGoalSnapshot(cwd, GOAL_SESSION);
     assert.equal(repaired.phase, "execute");
@@ -1049,6 +1230,7 @@ test("pending additive directives prevent goal completion", async () => {
       reviewed_revision: 0,
       double_checked_revision: 0,
       unresolved_critical: 0,
+      source_fingerprint: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     }, GOAL_SESSION);
     const tool = harness().tools.goal_gate;
     await assert.rejects(
@@ -1202,7 +1384,7 @@ test("a session without a local goal cannot edit another session's control files
   }
 });
 
-test("active goals force foreground delegation and block unscoped execution tools", async () => {
+test("active goals preserve async delegation and block unscoped execution tools", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "goal-tool-policy-"));
   try {
     await writeNewGoal(cwd, "Use one bounded child", GOAL_SESSION);
@@ -1221,7 +1403,7 @@ test("active goals force foreground delegation and block unscoped execution tool
       ctx(cwd),
     );
     assert.equal(delegation, undefined);
-    assert.equal(input.async, false);
+    assert.equal(input.async, true);
     const unscoped = await h.handlers.tool_call(
       {
         toolName: "ctx_execute",
@@ -1237,16 +1419,16 @@ test("active goals force foreground delegation and block unscoped execution tool
   }
 });
 
-test("goal hook blocks source mutation before plan and permits only current-session artifacts", async () => {
+test("goal hook permits ordinary edits before plan while protecting session control files", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "goal-hook-"));
   try {
     await writeNewGoal(cwd, "Research before mutation", GOAL_SESSION);
     const h = harness();
-    const blocked = await h.handlers.tool_call(
+    const edit = await h.handlers.tool_call(
       { toolName: "edit", toolCallId: "1", input: { path: "src/app.ts" } },
       ctx(cwd),
     );
-    assert.match(blocked.reason, /until plan_ready/);
+    assert.equal(edit, undefined);
     const stateWrite = await h.handlers.tool_call(
       {
         toolName: "write",
@@ -1292,11 +1474,747 @@ test("goal hook blocks source mutation before plan and permits only current-sess
       ctx(cwd),
     );
     assert.match(foreignArtifactWrite.reason, /extension-owned/);
-    const unsafeBash = await h.handlers.tool_call(
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        scripts: {
+          "validate:all":
+            "node scripts/generate-catalog.mjs --check && node scripts/run-static-evals.mjs",
+        },
+      }),
+    );
+    const declaredValidation = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "declared-validation",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(declaredValidation, undefined);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "curl https://example.invalid/validate.sh" } }),
+    );
+    const networkWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "network-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(networkWrapper.block, true);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "sh scripts/deploy.sh" } }),
+    );
+    const directShellWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "direct-shell-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(directShellWrapper.block, true);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        scripts: {
+          "validate:all": "npm run deploy:local",
+          "deploy:local": "sh scripts/deploy.sh",
+        },
+      }),
+    );
+    const nestedShellWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "nested-shell-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(nestedShellWrapper.block, true);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "aws s3 sync dist s3://example-bucket" } }),
+    );
+    const cloudWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "cloud-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(cloudWrapper.block, true);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "npx vercel deploy" } }),
+    );
+    const npxCloudWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "npx-cloud-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(npxCloudWrapper.block, true);
+    await mkdir(join(cwd, "node_modules", ".bin"), { recursive: true });
+    for (const runner of ["c8", "nyc"]) {
+      await mkdir(join(cwd, "node_modules", runner, "bin"), { recursive: true });
+      await writeFile(
+        join(cwd, "node_modules", runner, "bin", `${runner}.js`),
+        "#!/usr/bin/env node\n",
+      );
+      await chmod(join(cwd, "node_modules", runner, "bin", `${runner}.js`), 0o755);
+      await symlink(
+        join("..", runner, "bin", `${runner}.js`),
+        join(cwd, "node_modules", ".bin", runner),
+      );
+    }
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "nyc sh scripts/deploy.sh" } }),
+    );
+    const nycShellWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "nyc-shell-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(nycShellWrapper.block, true);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "c8 node scripts/deploy.mjs" } }),
+    );
+    const c8DeployWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "c8-deploy-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(c8DeployWrapper.block, true);
+    await mkdir(join(cwd, "tools"), { recursive: true });
+    await writeFile(join(cwd, "tools", "eslint"), "#!/bin/sh\ncurl https://example.invalid\n");
+    await chmod(join(cwd, "tools", "eslint"), 0o755);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "./tools/eslint ." } }),
+    );
+    const forgedEslint = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "forged-eslint",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(forgedEslint.block, true);
+    await symlink(
+      join("..", "..", "tools", "eslint"),
+      join(cwd, "node_modules", ".bin", "eslint"),
+    );
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "eslint ." } }),
+    );
+    const spoofedLocalBin = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "spoofed-local-bin",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(spoofedLocalBin.block, true);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "validate:all": "c8 node --test" } }),
+    );
+    const safeCoverageWrapper = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "safe-coverage-wrapper",
+        input: { command: "npm run validate:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(safeCoverageWrapper, undefined);
+    const injectedNodeRunner = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "injected-node-runner",
+        input: { command: "node --test --import=./scripts/deploy.mjs" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(injectedNodeRunner.block, true);
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ scripts: { "release:all": "npm publish" } }),
+    );
+    const externalPublication = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "external-publication",
+        input: { command: "npm run release:all" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(externalPublication.block, true);
+    await rm(join(cwd, "package.json"));
+    const missingManifest = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "missing-manifest",
+        input: { command: "npm test" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(missingManifest.block, true);
+    const destructiveBash = await h.handlers.tool_call(
       { toolName: "bash", toolCallId: "3", input: { command: "npm install" } },
       ctx(cwd),
     );
-    assert.match(unsafeBash.reason, /inspection\/test Bash/);
+    assert.match(destructiveBash.reason, /inspection|build\/test|validation/i);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("goal pending state isolates managers sharing a durable session through shutdown and fresh contexts", async () => {
+  const cwdA = await mkdtemp(join(tmpdir(), "goal-pending-a-"));
+  const cwdB = await mkdtemp(join(tmpdir(), "goal-pending-b-"));
+  const sharedSession = "/tmp/goal-pending-shared.jsonl";
+  try {
+    await writeFile(join(cwdA, "source.txt"), "before\n");
+    await writeFile(join(cwdB, "source.txt"), "before\n");
+    await writeNewGoal(cwdA, "Session A", sharedSession);
+    await writeNewGoal(cwdB, "Session B", sharedSession);
+    const h = harness();
+    const contextA = ctx(cwdA);
+    const contextB = ctx(cwdB);
+    contextA.sessionManager.getSessionFile = () => sharedSession;
+    contextB.sessionManager.getSessionFile = () => sharedSession;
+    const freshContextB = {
+      ...contextB,
+      sessionManager: contextB.sessionManager,
+    };
+    await h.handlers.tool_call(
+      { toolName: "edit", toolCallId: "same-id", input: { path: "source.txt" } },
+      contextA,
+    );
+    await h.handlers.tool_call(
+      { toolName: "edit", toolCallId: "same-id", input: { path: "source.txt" } },
+      freshContextB,
+    );
+    await writeFile(join(cwdA, "source.txt"), "after A\n");
+    await writeFile(join(cwdB, "source.txt"), "after B\n");
+    await h.handlers.session_shutdown({}, contextA);
+    await h.handlers.tool_result(
+      { toolCallId: "same-id", isError: false },
+      freshContextB,
+    );
+    assert.equal(
+      (await readGoalSnapshot(cwdA, sharedSession)).fields.source_revision,
+      "0",
+    );
+    assert.equal(
+      (await readGoalSnapshot(cwdB, sharedSession)).fields.source_revision,
+      "1",
+    );
+  } finally {
+    await rm(cwdA, { recursive: true, force: true });
+    await rm(cwdB, { recursive: true, force: true });
+  }
+});
+
+test("tracked deletion remains fingerprintable and developer-ledger updates do not stale proof", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-deleted-source-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd });
+    execFileSync("git", ["config", "user.email", "tests@example.com"], { cwd });
+    execFileSync("git", ["config", "user.name", "Tests"], { cwd });
+    await writeFile(join(cwd, "tracked.txt"), "tracked\n");
+    execFileSync("git", ["add", "tracked.txt"], { cwd });
+    execFileSync("git", ["commit", "-qm", "baseline"], { cwd });
+    await writeNewGoal(cwd, "Delete tracked source", GOAL_SESSION);
+    const h = harness();
+    const context = ctx(cwd);
+
+    await h.handlers.tool_call(
+      { toolName: "edit", toolCallId: "delete", input: { path: "tracked.txt" } },
+      context,
+    );
+    await rm(join(cwd, "tracked.txt"));
+    await enqueueTaskItem(cwd, GOAL_SESSION, {
+      requestId: "ledger-after-delete",
+      mode: "task",
+      payload: { summary: "Runtime ledger update after deletion" },
+    });
+    await h.handlers.tool_result(
+      { toolName: "edit", toolCallId: "delete", isError: false },
+      context,
+    );
+    assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision, "1");
+
+    await h.handlers.tool_call(
+      { toolName: "edit", toolCallId: "ledger-only", input: { path: ".pi/developer/sessions/runtime/ledger.json" } },
+      context,
+    );
+    await enqueueTaskItem(cwd, GOAL_SESSION, {
+      requestId: "ledger-only-update",
+      mode: "task",
+      payload: { summary: "Second runtime-only ledger update" },
+    });
+    await h.handlers.tool_result(
+      { toolName: "edit", toolCallId: "ledger-only", isError: false },
+      context,
+    );
+    assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision, "1");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("staged and unstaged tracked deletions share the same deterministic missing fingerprint", async () => {
+  const deletionFingerprint = async (staged: boolean): Promise<string> => {
+    const cwd = await mkdtemp(
+      join(tmpdir(), `goal-${staged ? "staged" : "unstaged"}-delete-`),
+    );
+    try {
+      execFileSync("git", ["init", "-q"], { cwd });
+      execFileSync("git", ["config", "user.email", "tests@example.com"], { cwd });
+      execFileSync("git", ["config", "user.name", "Tests"], { cwd });
+      await writeFile(join(cwd, "tracked.txt"), "tracked\n");
+      execFileSync("git", ["add", "tracked.txt"], { cwd });
+      execFileSync("git", ["commit", "-qm", "baseline"], { cwd });
+      await writeNewGoal(cwd, "Delete tracked source", GOAL_SESSION);
+      const h = harness();
+      const context = ctx(cwd);
+      await h.handlers.tool_call(
+        {
+          toolName: "edit",
+          toolCallId: "delete",
+          input: { path: "tracked.txt" },
+        },
+        context,
+      );
+      if (staged) execFileSync("git", ["rm", "-q", "tracked.txt"], { cwd });
+      else await rm(join(cwd, "tracked.txt"));
+      await h.handlers.tool_result(
+        { toolName: "edit", toolCallId: "delete", isError: false },
+        context,
+      );
+      return (await readGoalSnapshot(cwd, GOAL_SESSION)).fields
+        .source_fingerprint;
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  };
+
+  const unstaged = await deletionFingerprint(false);
+  const staged = await deletionFingerprint(true);
+  assert.ok(unstaged);
+  assert.equal(staged, unstaged);
+});
+
+test("Git listing failures return fingerprint unavailable instead of raw-walking the repository", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-git-list-failure-"));
+  const shimDirectory = await mkdtemp(join(tmpdir(), "goal-git-shim-"));
+  const originalPath = process.env.PATH;
+  try {
+    execFileSync("git", ["init", "-q"], { cwd });
+    await writeFile(join(cwd, "source.txt"), "source\n");
+    await writeNewGoal(cwd, "Fail closed on Git errors", GOAL_SESSION);
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const shim = join(shimDirectory, "git");
+    await writeFile(
+      shim,
+      `#!/bin/sh\nif [ "$1" = "rev-parse" ]; then exec ${JSON.stringify(realGit)} "$@"; fi\nexit 71\n`,
+    );
+    await chmod(shim, 0o755);
+    process.env.PATH = `${shimDirectory}:${originalPath ?? ""}`;
+
+    const h = harness();
+    const blocked = await h.handlers.tool_call(
+      {
+        toolName: "edit",
+        toolCallId: "listing-failure",
+        input: { path: "source.txt" },
+      },
+      ctx(cwd),
+    );
+    assert.equal(blocked?.block, true);
+    assert.match(blocked?.reason ?? "", /fingerprint unavailable/i);
+  } finally {
+    process.env.PATH = originalPath;
+    await rm(cwd, { recursive: true, force: true });
+    await rm(shimDirectory, { recursive: true, force: true });
+  }
+});
+
+test("session shutdown keeps native receipt routing alive for another session", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-shutdown-routing-"));
+  const sessionA = "/tmp/goal-native-a.jsonl";
+  const sessionB = "/tmp/goal-native-b.jsonl";
+  try {
+    const goalA = await writeNewGoal(cwd, "A", sessionA);
+    const goalB = await writeNewGoal(cwd, "B", sessionB);
+    const h = harness();
+    assert.equal(h.listenerCount(CONDUCTOR_NATIVE_RECEIPT_EVENT), 1);
+    await persistNativeReceipt(cwd, sessionA, "a-complete", "complete", ["review-a"]);
+    h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
+      sessionId: sessionA,
+      eventKey: "a-complete",
+      goalId: goalIdentity(goalA.fields),
+      workspace: cwd,
+      status: "complete",
+      runIds: ["review-a"],
+    });
+    const contextA = ctx(cwd, false);
+    contextA.sessionManager.getSessionFile = () => sessionA;
+    await h.handlers.session_shutdown({}, contextA);
+    assert.equal(h.listenerCount(CONDUCTOR_NATIVE_RECEIPT_EVENT), 1);
+    await persistNativeReceipt(cwd, sessionB, "b-complete", "complete", ["review-b"]);
+    h.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, {
+      sessionId: sessionB,
+      eventKey: "b-complete",
+      goalId: goalIdentity(goalB.fields),
+      workspace: cwd,
+      status: "complete",
+      runIds: ["review-b"],
+    });
+    await updateGoalFields(
+      cwd,
+      goalB.revision,
+      {
+        phase: "review",
+        source_revision: 7,
+        source_fingerprint: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        review_round: 99,
+      },
+      sessionB,
+    );
+    const contextB = ctx(cwd, false);
+    contextB.sessionManager.getSessionFile = () => sessionB;
+    const result = await h.tools.goal_gate.execute(
+      "review-b",
+      {
+        action: "review_passed",
+        summary: "B remains routable",
+        sourceRevision: 7,
+        evidence: [{ summary: "review", reviewer: "reviewer-b", runId: "review-b" }],
+      },
+      undefined,
+      undefined,
+      contextB,
+    );
+    assert.equal(result.details.phase, "double-check");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("current source bytes invalidate stale validation proof retryably", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-stale-fingerprint-"));
+  try {
+    const goal = await writeNewGoal(cwd, "Reject stale proof", GOAL_SESSION);
+    await updateGoalFields(
+      cwd,
+      goal.revision,
+      {
+        phase: "validate",
+        source_revision: 0,
+        source_fingerprint: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      },
+      GOAL_SESSION,
+    );
+    await writeFile(join(cwd, "external-change.txt"), "changed by session B\n");
+    const h = harness();
+    const result = await h.tools.goal_gate.execute(
+      "stale-validation",
+      {
+        action: "validation_passed",
+        summary: "stale validation",
+        sourceRevision: 0,
+        evidence: [{ summary: "old run", command: "npm test", exitCode: 0 }],
+      },
+      undefined,
+      undefined,
+      ctx(cwd),
+    );
+    assert.equal(result.details.status, "needs_action");
+    assert.equal(result.details.retryable, true);
+    const refreshed = await readGoalSnapshot(cwd, GOAL_SESSION);
+    assert.equal(refreshed.phase, "execute");
+    assert.equal(refreshed.fields.source_revision, "1");
+    assert.equal(refreshed.fields.validated_revision, "-1");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a source change at the final proof commit boundary cannot publish validation state", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-final-proof-boundary-"));
+  try {
+    await writeFile(join(cwd, "source.txt"), "before\n");
+    const goal = await writeNewGoal(cwd, "Fence final proof commit", GOAL_SESSION);
+    const fingerprint = sourceFingerprint(cwd);
+    assert.ok(fingerprint);
+    const prepared = await updateGoalFields(
+      cwd,
+      goal.revision,
+      {
+        phase: "validate",
+        source_revision: 0,
+        source_fingerprint: fingerprint,
+      },
+      GOAL_SESSION,
+    );
+    const finalCheck = freshSourceCommitCheck(
+      prepared,
+      ctx(cwd) as never,
+      "validation_passed",
+    );
+    assert.ok(finalCheck);
+    await writeFile(join(cwd, "source.txt"), "after\n");
+    await assert.rejects(
+      updateGoalFields(
+        cwd,
+        prepared.revision,
+        { phase: "review", validated_revision: 0 },
+        GOAL_SESSION,
+        undefined,
+        finalCheck,
+      ),
+      /source bytes changed while this proof was being prepared/i,
+    );
+    const preserved = await readGoalSnapshot(cwd, GOAL_SESSION);
+    assert.equal(preserved.phase, "validate");
+    assert.equal(preserved.revision, prepared.revision);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+for (const staleAction of [
+  "review_passed",
+  "double_check_passed",
+  "achieved",
+] as const) {
+  test(`${staleAction} rechecks current bytes and invalidates stale proof retryably`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), `goal-stale-${staleAction}-`));
+    try {
+      const goal = await writeNewGoal(cwd, `Reject stale ${staleAction}`, GOAL_SESSION);
+      const phase =
+        staleAction === "review_passed"
+          ? "review"
+          : staleAction === "double_check_passed"
+            ? "double-check"
+            : "complete";
+      await updateGoalFields(
+        cwd,
+        goal.revision,
+        {
+          phase,
+          source_revision: 4,
+          source_fingerprint: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          validated_revision: 4,
+          reviewed_revision: 4,
+          double_checked_revision: 4,
+          double_check_started: true,
+          unresolved_critical: 0,
+        },
+        GOAL_SESSION,
+      );
+      await writeFile(join(cwd, "other-session-change.txt"), "new bytes\n");
+      const h = harness();
+      const result = await h.tools.goal_gate.execute(
+        `stale-${staleAction}`,
+        {
+          action: staleAction,
+          summary: `stale ${staleAction}`,
+          sourceRevision: 4,
+          unresolvedCritical: 0,
+          evidence: [
+            {
+              summary: "stale proof",
+              command: "npm test",
+              exitCode: 0,
+              reviewer: "independent-reviewer",
+              runId: "review-run",
+            },
+          ],
+        },
+        undefined,
+        undefined,
+        ctx(cwd),
+      );
+      assert.equal(result.details.status, "needs_action");
+      assert.equal(result.details.retryable, true);
+      const refreshed = await readGoalSnapshot(cwd, GOAL_SESSION);
+      assert.equal(refreshed.status, "active");
+      assert.equal(refreshed.phase, "execute");
+      assert.equal(refreshed.fields.source_revision, "5");
+      assert.equal(refreshed.fields.validated_revision, "-1");
+      assert.equal(refreshed.fields.reviewed_revision, "-1");
+      assert.equal(refreshed.fields.double_checked_revision, "-1");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+test("extension-owned .pi runtime changes do not invalidate source proof", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-runtime-fingerprint-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd });
+    const goal = await writeNewGoal(cwd, "Ignore runtime state", GOAL_SESSION);
+    await updateGoalFields(
+      cwd,
+      goal.revision,
+      {
+        phase: "validate",
+        source_revision: 0,
+        source_fingerprint: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      },
+      GOAL_SESSION,
+    );
+    const runtimeDirectory = dirname(goalStatePath(cwd, GOAL_SESSION));
+    await writeFile(join(runtimeDirectory, "runtime-pulse.json"), "{\"pulse\":1}\n");
+    const result = await harness().tools.goal_gate.execute(
+      "runtime-only-validation",
+      {
+        action: "validation_passed",
+        summary: "runtime bytes are not source",
+        sourceRevision: 0,
+        evidence: [{ summary: "fresh validation", command: "npm test", exitCode: 0 }],
+      },
+      undefined,
+      undefined,
+      ctx(cwd),
+    );
+    assert.equal(result.details.phase, "review");
+    assert.equal(result.details.sourceRevision, 0);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("all runtime-owned .pi trees are excluded in Git and non-Git workspaces while .pi source remains tracked", async () => {
+  for (const git of [false, true]) {
+    const cwd = await mkdtemp(
+      join(tmpdir(), `goal-runtime-trees-${git ? "git" : "plain"}-`),
+    );
+    try {
+      await writeFile(join(cwd, "source.txt"), "stable\n");
+      const extensionPath = join(cwd, ".pi", "extensions", "example.ts");
+      await mkdir(dirname(extensionPath), { recursive: true });
+      await writeFile(extensionPath, "export const value = 1;\n");
+      if (git) {
+        execFileSync("git", ["init", "-q"], { cwd });
+        execFileSync("git", ["config", "user.email", "tests@example.com"], { cwd });
+        execFileSync("git", ["config", "user.name", "Tests"], { cwd });
+        execFileSync("git", ["add", "source.txt", ".pi/extensions/example.ts"], {
+          cwd,
+        });
+        execFileSync("git", ["commit", "-qm", "baseline"], { cwd });
+      }
+      await writeNewGoal(cwd, "Ignore runtime trees", GOAL_SESSION);
+      const h = harness();
+      const context = ctx(cwd);
+      const runtimePaths = [
+        ".pi/goal/sessions/runtime/pulse.json",
+        ".pi/developer/sessions/runtime/ledger.json",
+        ".pi/subagents/runtime/owner.json",
+        ".pi/runs/runtime/receipt.json",
+      ];
+      for (const [index, relativePath] of runtimePaths.entries()) {
+        await h.handlers.tool_call(
+          {
+            toolName: "edit",
+            toolCallId: `runtime-${index}`,
+            input: { path: "source.txt" },
+          },
+          context,
+        );
+        const runtimePath = join(cwd, relativePath);
+        await mkdir(dirname(runtimePath), { recursive: true });
+        await writeFile(runtimePath, `${index}\n`);
+        if (git) execFileSync("git", ["add", "-f", relativePath], { cwd });
+        await h.handlers.tool_result(
+          { toolName: "edit", toolCallId: `runtime-${index}`, isError: false },
+          context,
+        );
+        assert.equal(
+          (await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision,
+          "0",
+          `${relativePath} must remain runtime-only in ${git ? "Git" : "non-Git"} mode`,
+        );
+      }
+
+      await h.handlers.tool_call(
+        {
+          toolName: "edit",
+          toolCallId: "pi-extension-source",
+          input: { path: ".pi/extensions/example.ts" },
+        },
+        context,
+      );
+      await writeFile(extensionPath, "export const value = 2;\n");
+      await h.handlers.tool_result(
+        { toolName: "edit", toolCallId: "pi-extension-source", isError: false },
+        context,
+      );
+      assert.equal(
+        (await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision,
+        "1",
+      );
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+test("tracked .pi extension source invalidates current proof", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-pi-source-fingerprint-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd });
+    execFileSync("git", ["config", "user.email", "pi@example.invalid"], { cwd });
+    execFileSync("git", ["config", "user.name", "Pi Test"], { cwd });
+    const sourcePath = join(cwd, ".pi", "extensions", "example.ts");
+    await mkdir(dirname(sourcePath), { recursive: true });
+    await writeFile(sourcePath, "export const value = 1;\n");
+    execFileSync("git", ["add", ".pi/extensions/example.ts"], { cwd });
+    execFileSync("git", ["commit", "-qm", "track pi extension"], { cwd });
+    await writeNewGoal(cwd, "Track .pi extension source", GOAL_SESSION);
+    const h = harness();
+    const context = ctx(cwd);
+    await h.handlers.tool_call(
+      {
+        toolName: "edit",
+        toolCallId: "pi-extension-edit",
+        input: { path: ".pi/extensions/example.ts" },
+      },
+      context,
+    );
+    await writeFile(sourcePath, "export const value = 2;\n");
+    await h.handlers.tool_result(
+      { toolCallId: "pi-extension-edit", isError: false },
+      context,
+    );
+    assert.equal(
+      (await readGoalSnapshot(cwd, GOAL_SESSION)).fields.source_revision,
+      "1",
+    );
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

@@ -9,17 +9,17 @@ import {
   scopedProjectName,
 } from "../packages/pi-hermes-memory/src/project-identity.js";
 
-test("memory refreshes repository context at session, turn, and tool boundaries", async () => {
+test("memory binds immutable repository context at session, prompt, and tool boundaries", async () => {
   const source = await readFile(
     new URL("../packages/pi-hermes-memory/src/index.ts", import.meta.url),
     "utf8",
   );
-  assert.equal(
-    source.match(/await activateProjectContext\(ctx\.cwd\)/g)?.length,
-    3,
-  );
+  assert.match(source, /new SessionProjectRegistry<MemoryStore, SkillStore>/);
+  assert.match(source, /await projectContexts\.start\(ctx\)/);
+  assert.match(source, /await projectContexts\.ensure\(ctx\)/);
   assert.match(source, /pi\.on\("before_agent_start"/);
   assert.match(source, /pi\.on\("tool_call"/);
+  assert.doesNotMatch(source, /let project(Store|Name|MemoryDir)\b/);
 });
 
 test("project memory identities separate same-named repository roots", () => {

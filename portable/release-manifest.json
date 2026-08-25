@@ -21,10 +21,10 @@
     "lockSha256": "c9b9c726b957caa0f3be07f630485ea86880d50bcbcdfd2dcf101098bf3453bb"
   },
   "candidate": {
-    "status": "authorized-for-branch-publication",
+    "status": "published-to-authorized-branches",
     "inventory": "portable/inventory.personal.json",
-    "inventoryLockSha256": "9d59d8c051a248d23126d964b7f1bb0919e0f4cca3feb604ab46fc438ea66882",
-    "note": "This validated candidate is authorized for publication to the personal main branch and a new non-main ymek branch; immutable historical tags remain unchanged."
+    "inventoryLockSha256": "2da0198c1742a4322a05f61dd4b8d88d0294ecc8b39489e520fcbdf9812e62f8",
+    "note": "This validated candidate is published to TradeWithCash2025/Pi-Agent-setup main and ymek/pi-daedalus pi-global-lean-runtime-20260824; immutable historical tags remain unchanged."
   },
   "workDeltaBaseRef": "v4.3.1",
   "workDeltaAllowlist": [

@@ -4,6 +4,6 @@ export const DEVELOPER_STATE_CHANGED_EVENT =
 export type DeveloperStateChangedEvent = {
   source: "goal" | "conductor" | "controller" | "queue";
   reason: string;
-  sessionId?: string;
-  workspace?: string;
+  sessionId: string;
+  workspace: string;
 };

@@ -3,6 +3,7 @@ import {
   mkdir,
   readFile,
   rename,
+  rm,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -85,6 +86,7 @@ export type DispatchStage =
 export type DispatchOptions = {
   now?: () => number;
   fault?: (stage: DispatchStage) => void;
+  mutationAllowed?: () => boolean;
 };
 
 const MODE_SET = new Set<QueueMode>(
@@ -403,14 +405,31 @@ export async function readTaskLedger(
   }
 }
 
-async function atomicWriteLedger(path: string, ledger: TaskLedger): Promise<void> {
+async function atomicWriteLedger(
+  path: string,
+  ledger: TaskLedger,
+  mutationAllowed?: () => boolean,
+): Promise<void> {
+  if (mutationAllowed && !mutationAllowed())
+    throw new Error("Task-ledger mutation fenced by a retired live session.");
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  if (mutationAllowed && !mutationAllowed())
+    throw new Error("Task-ledger mutation fenced by a retired live session.");
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(ledger, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  await rename(temporary, path);
+  let published = false;
+  try {
+    await writeFile(temporary, `${JSON.stringify(ledger, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    if (mutationAllowed && !mutationAllowed())
+      throw new Error("Task-ledger mutation fenced by a retired live session.");
+    await rename(temporary, path);
+    published = true;
+  } catch (error) {
+    if (!published) await rm(temporary, { force: true });
+    throw error;
+  }
 }
 
 async function withLedgerLock<T>(
@@ -458,7 +477,7 @@ export async function enqueueTaskItem(
   cwd: string,
   currentSession: string,
   input: EnqueueTaskInput,
-  options: { now?: () => number } = {},
+  options: { now?: () => number; mutationAllowed?: () => boolean } = {},
 ): Promise<TaskItem> {
   if (!REQUEST_ID.test(input.requestId))
     throw new Error("requestId must be a stable 1-128 character identifier.");
@@ -506,7 +525,7 @@ export async function enqueueTaskItem(
       items: [...ledger.items, item],
     };
     validateTaskGraph(next.items);
-    await atomicWriteLedger(path, next);
+    await atomicWriteLedger(path, next, options.mutationAllowed);
     return item;
   });
 }
@@ -530,7 +549,7 @@ export async function promoteTaskItemsToGoal(
   currentSession: string,
   ids: readonly string[],
   reason: string,
-  options: { now?: () => number } = {},
+  options: { now?: () => number; mutationAllowed?: () => boolean } = {},
 ): Promise<TaskLedger> {
   if (ids.length === 0 || new Set(ids).size !== ids.length)
     throw new Error("Goal promotion requires unique ready task IDs.");
@@ -565,7 +584,7 @@ export async function promoteTaskItemsToGoal(
           : item,
       ),
     };
-    await atomicWriteLedger(path, next);
+    await atomicWriteLedger(path, next, options.mutationAllowed);
     return next;
   });
 }
@@ -576,7 +595,7 @@ export async function completePromotedTaskItems(
   currentSession: string,
   goalDigest: string,
   provenIds: ReadonlySet<string>,
-  options: { now?: () => number } = {},
+  options: { now?: () => number; mutationAllowed?: () => boolean } = {},
 ): Promise<TaskLedger> {
   const now = options.now ?? Date.now;
   return withLedgerLock(cwd, currentSession, async (ledger, path) => {
@@ -604,7 +623,7 @@ export async function completePromotedTaskItems(
           : item,
       ),
     };
-    await atomicWriteLedger(path, next);
+    await atomicWriteLedger(path, next, options.mutationAllowed);
     return next;
   });
 }
@@ -614,6 +633,7 @@ async function updateItem(
   currentSession: string,
   id: string,
   update: (item: TaskItem, ledger: TaskLedger) => TaskItem,
+  mutationAllowed?: () => boolean,
 ): Promise<TaskItem> {
   return withLedgerLock(cwd, currentSession, async (ledger, path) => {
     const current = ledger.items.find((item) => item.id === id);
@@ -625,7 +645,7 @@ async function updateItem(
       items: ledger.items.map((item) => (item.id === id ? changed : item)),
     };
     validateTaskGraph(next.items);
-    await atomicWriteLedger(path, next);
+    await atomicWriteLedger(path, next, mutationAllowed);
     return changed;
   });
 }
@@ -634,7 +654,7 @@ export async function dispatchTaskItem(
   cwd: string,
   currentSession: string,
   id: string,
-  dispatcher: (item: TaskItem) => Promise<void>,
+  dispatcher: (item: TaskItem) => Promise<void | "deferred">,
   options: DispatchOptions = {},
 ): Promise<TaskItem> {
   const now = options.now ?? Date.now;
@@ -654,31 +674,62 @@ export async function dispatchTaskItem(
       updatedAt: timestamp,
       lastReason: "dispatch intent persisted before local Pi API call",
     };
-  });
+  }, options.mutationAllowed);
+  const matchesDispatchIntent = (item: TaskItem): boolean =>
+    item.status === "dispatching" &&
+    item.attempts === dispatching.attempts &&
+    item.lastAttemptAt === dispatching.lastAttemptAt;
 
   options.fault?.("before-dispatch");
   try {
-    await dispatcher(dispatching);
+    const disposition = await dispatcher(dispatching);
+    if (disposition === "deferred")
+      return updateItem(cwd, currentSession, id, (item) => {
+        // This is cleanup of this invocation's persisted intent, not a new
+        // session mutation. A precise receipt match prevents a late callback
+        // from rewinding a later attempt for the same item.
+        if (
+          !matchesDispatchIntent(item)
+        )
+          throw new Error("Dispatch intent changed before safe deferral rollback.");
+        return {
+          ...item,
+          status: "queued",
+          attempts: Math.max(0, item.attempts - 1),
+          lastAttemptAt: undefined,
+          updatedAt: nowIso(now),
+          lastReason:
+          "Local Pi delivery deferred because this session was no longer live for delivery.",
+        };
+      });
   } catch (error) {
-    await updateItem(cwd, currentSession, id, (item) => ({
-      ...item,
-      status: "delivery-uncertain",
-      updatedAt: nowIso(now),
-      lastReason:
-        "The local dispatch call failed after it began; delivery may have happened and retry can duplicate it.",
-    }));
+    await updateItem(cwd, currentSession, id, (item) => {
+      if (!matchesDispatchIntent(item))
+        throw new Error("Dispatch intent changed before failure receipt could be recorded.");
+      return {
+        ...item,
+        status: "delivery-uncertain",
+        updatedAt: nowIso(now),
+        lastReason:
+          "The local dispatch call failed after it began; delivery may have happened and retry can duplicate it.",
+      };
+    }, options.mutationAllowed);
     throw error;
   }
   options.fault?.("after-dispatch");
 
-  const attempted = await updateItem(cwd, currentSession, id, (item) => ({
-    ...item,
-    status: "attempted",
-    attemptedAt: nowIso(now),
-    updatedAt: nowIso(now),
-    lastReason:
-      "Local Pi API accepted the dispatch attempt; recipient delivery or processing is not proven.",
-  }));
+  const attempted = await updateItem(cwd, currentSession, id, (item) => {
+    if (!matchesDispatchIntent(item))
+      throw new Error("Dispatch intent changed before accepted receipt could be recorded.");
+    return {
+      ...item,
+      status: "attempted",
+      attemptedAt: nowIso(now),
+      updatedAt: nowIso(now),
+      lastReason:
+        "Local Pi API accepted the dispatch attempt; recipient delivery or processing is not proven.",
+    };
+  }, options.mutationAllowed);
   options.fault?.("after-receipt");
   return attempted;
 }
@@ -686,7 +737,7 @@ export async function dispatchTaskItem(
 export async function recoverTaskLedger(
   cwd: string,
   currentSession: string,
-  options: { now?: () => number } = {},
+  options: { now?: () => number; mutationAllowed?: () => boolean } = {},
 ): Promise<TaskLedger> {
   const now = options.now ?? Date.now;
   return withLedgerLock(cwd, currentSession, async (ledger, path) => {
@@ -704,7 +755,7 @@ export async function recoverTaskLedger(
     });
     if (!changed) return ledger;
     const next = { ...ledger, revision: ledger.revision + 1, items };
-    await atomicWriteLedger(path, next);
+    await atomicWriteLedger(path, next, options.mutationAllowed);
     return next;
   });
 }
@@ -715,7 +766,11 @@ export async function reconcileTaskItem(
   id: string,
   action: "retry" | "acknowledged" | "handled" | "cancelled" | "blocked",
   reason: string,
-  options: { now?: () => number; confirmed?: boolean } = {},
+  options: {
+    now?: () => number;
+    confirmed?: boolean;
+    mutationAllowed?: () => boolean;
+  } = {},
 ): Promise<TaskItem> {
   const now = options.now ?? Date.now;
   return updateItem(cwd, currentSession, id, (item) => {
@@ -738,5 +793,5 @@ export async function reconcileTaskItem(
       updatedAt: nowIso(now),
       lastReason: sanitizedReason.text,
     };
-  });
+  }, options.mutationAllowed);
 }

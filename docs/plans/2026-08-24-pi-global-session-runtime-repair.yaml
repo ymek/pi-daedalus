@@ -1,0 +1,138 @@
+schema_version: 1
+template_id: codex_plan_template.v1
+title: pi-global-session-runtime-repair
+issue: pi-global-session-runtime-repair
+author: Codex
+date: "2026-08-24"
+status: approved
+plan_mode: codex-plan
+plan_scope_type: modify
+paired_checking_plan: docs/plans/checking_plan_2026-08-24-pi-global-session-runtime-repair.yaml
+runtime_options:
+  codex: "REQUIRED SUB-SKILL: superpowers:executing-plans or subagent-driven-development"
+  claude: "REQUIRED SUB-SKILL: superpowers:executing-plans"
+required_context_files_read_first:
+  purpose: Ground every repair in current source, tests, runtime settings, and preserved user changes.
+  core_required:
+    - { path: README.md, why: intended runtime contract }
+    - { path: docs/plans/2026-08-24-pi-global-session-runtime-design.md, why: approved architecture }
+    - { path: docs/specs/2026-08-24-pi-global-session-runtime-spec.md, why: testable requirements }
+    - { path: docs/flow-charts/2026-08-24-pi-global-session-runtime-flow-chart.yaml, why: lifecycle flow }
+    - { path: docs/logic-maps/2026-08-24-pi-global-session-runtime-logic-map.yaml, why: state invariants }
+    - { path: package.json, why: exact validation commands }
+objective:
+  restated:
+    - Remove workflow-only gates and false blockers.
+    - Isolate all mutable runtime state by session and workspace.
+    - Keep multiple sessions functional through interleaved start, work, native events, and shutdown.
+    - Preserve destructive, external-effect, path-containment, corruption, and proof-integrity protections.
+    - Preserve the pre-existing dirty checkout and integrate only the scoped repair delta.
+plan_intake:
+  user_messages:
+    - timestamp_utc: "2026-08-25 01:00"
+      message: "fix all the issues with PI global... remove all the gates and blockers... make it work and so that multiple sessions can work at the same time"
+    - timestamp_utc: "2026-08-25 01:40"
+      message: "I ALREADY TOLD YOU TO FIX IT"
+  agent_questions_and_user_answers:
+    - q_id: Q1
+      agent_question: Remove workflow gates while retaining destructive external and integrity protections?
+      provided_options: [proceed with recommended boundary, remove integrity protections too]
+      user_answer: proceed immediately with the requested fix
+      impact_on_plan: selected session-scoped nonblocking runtime while retaining integrity protections
+  locked_assumptions_and_constraints:
+    - Existing dirty changes are user-owned and must be preserved.
+    - No placeholders, unfinished production branches, or test-only production behavior.
+    - Regression tests must fail before each production repair.
+required_skill_usage:
+  must_use: [using-superpowers, brainstorming, writing-plans, systematic-debugging, test-driven-development, subagent-driven-development, verification-before-completion, double-check]
+  skills_used:
+    - { skill: full-audit, why: repo-wide evidence and prioritized remediation }
+    - { skill: app-expert-audit, why: lifecycle shared-state and resource-ownership review }
+    - { skill: using-git-worktrees, why: preserve dirty configured global source }
+pre_plan_artifact_requirements:
+  mandatory_before_plan_authoring: true
+  artifacts:
+    spec: docs/specs/2026-08-24-pi-global-session-runtime-spec.md
+    flow: docs/flow-charts/2026-08-24-pi-global-session-runtime-flow-chart.yaml
+    logic: docs/logic-maps/2026-08-24-pi-global-session-runtime-logic-map.yaml
+  existing_artifact_scan_results: No existing session-runtime spec, flow chart, or logic map existed; new artifacts were created from the required skill-local templates.
+request_breakdown:
+  requests:
+    - request: Remove arbitrary workflow gates.
+      purpose: This exists to let ordinary work progress so that PI does not dead-end on policy ceremony.
+    - request: Repair logic flaws and gaps across PI Global.
+      purpose: This exists to align live and persisted ownership so that observed state is trustworthy.
+    - request: Support simultaneous sessions.
+      purpose: This exists to isolate lifecycle and resources so that one session cannot interfere with another.
+self_questioning_and_solution_selection:
+  required: true
+  brainstorm_candidate_solutions:
+    min_options: 3
+    options:
+      - { option_id: O1, summary: disable controller extensions, pros: [small immediate change], cons: [breaks compatibility and leaves shared-state defects] }
+      - { option_id: O2, summary: change preferences only, pros: [minimal diff], cons: [masks blockers and leaves corruption races] }
+      - { option_id: O3, summary: session-scoped runtime plus advisory workflow, pros: [fixes root causes and retains integrity], cons: [requires coordinated multi-module tests] }
+  selected_solution:
+    option_id: O3
+    why_best: It is the only option that satisfies simultaneous-session correctness without weakening irreversible-operation protection.
+flow_description:
+  required_format: inputs -> transformations -> outputs -> side effects
+  value: session events -> scoped ownership and current-proof checks -> independent status/results -> session-owned durable writes
+invariants:
+  preconditions: [stable identity before session mutation]
+  postconditions: [foreign session remains unchanged]
+  must_never_happen: [global shutdown fan-out, process-wide tool hiding, stale proof acceptance, unsafe rollback]
+tasks:
+  - id: T1
+    title: Core extension lifecycle and workflow de-gating
+    files:
+      modify: [extensions/engineering-controller/index.ts, extensions/conductor/index.ts, extensions/goal/index.ts, extensions/goal/state.ts, extensions/developer-board/index.ts, extensions/subagent-model-randomizer/index.ts]
+      test: [test/controller.test.mts, test/conductor.test.mts, test/goal-extension.test.mts, test/goal-gate.test.mts, test/developer-board.test.mts, test/model-auto-extension.test.mts]
+    steps:
+      - Write interleaved two-session tests that reproduce singleton overwrite, global shutdown, duplicate tool IDs, global tool hiding, stale proof, and failover bleed.
+      - Run focused tests and confirm the expected failures.
+      - Implement session-keyed runtimes, scoped cleanup, current source proof, and nonterminal workflow progress.
+      - Run focused tests and the complete unit suite.
+  - id: T2
+    title: Hermes session and project ownership
+    files:
+      modify: [packages/pi-hermes-memory/src/index.ts, packages/pi-hermes-memory/src/memory-tool.ts, packages/pi-hermes-memory/src/session-flush.ts, packages/pi-hermes-memory/src/background-review.ts, packages/pi-hermes-memory/src/session-live-index.ts]
+      test: [test/runtime-hardening-regression.test.mts, packages/pi-hermes-memory/test]
+    steps:
+      - Write an awaited two-project interleaving test and shutdown-isolation tests.
+      - Run them and confirm cross-project/session failure.
+      - Introduce immutable per-session project contexts and scoped schedulers.
+      - Run Hermes-focused and root unit tests.
+  - id: T3
+    title: Fenced setup transaction and global-source consistency
+    files:
+      modify: [scripts/bootstrap-pi.mjs, extensions/setup-reconciler/index.ts, scripts/doctor-portable.mjs]
+      test: [test/setup-reconciler.test.mts, test/portable-bootstrap.test.mts, scripts/test-clean-install.mjs]
+    steps:
+      - Make setup tests independent of real global settings and add overlapping transaction regressions.
+      - Confirm failures on the approved baseline.
+      - Move lock ownership into bootstrap and fence commit/rollback by transaction token and byte fingerprints.
+      - Run setup, portable, and clean-install checks.
+  - id: T4
+    title: Documentation generated artifacts and aggregate verification
+    files:
+      modify: [README.md, CHANGELOG.md, VALIDATION_REPORT.md, SHA256SUMS]
+    steps:
+      - Update runtime behavior documentation and validation evidence.
+      - Regenerate checksums only after final source bytes stabilize.
+      - Run npm test, clean install, release validation, doctor, checksum, and git diff checks.
+      - Complete independent spec review, code-quality review, final review, and double-check.
+verification_commands:
+  - npm run test:unit
+  - npm run validate:all
+  - npm test
+  - npm run test:clean-install
+  - npm run validate:release
+  - node scripts/doctor-portable.mjs
+  - npm run check:checksums
+  - git diff --check
+integration:
+  baseline_commit: bca6dde042cd6c3e78f427123f8a2256e624dd61
+  isolated_worktree: /Users/jacobfox/.worktrees/Pi-Agent-setup/pi-global-session-runtime-repair
+  target_checkout: /Users/jacobfox/Developer/Pi-Agent-setup
+  method: apply only the baseline-to-final repair diff after verification

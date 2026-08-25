@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "profile": "personal",
   "package": "pi-developer-packages@4.4.0",
-  "lockSha256": "9d59d8c051a248d23126d964b7f1bb0919e0f4cca3feb604ab46fc438ea66882",
+  "lockSha256": "2da0198c1742a4322a05f61dd4b8d88d0294ecc8b39489e520fcbdf9812e62f8",
   "piCoreBundled": false,
   "authenticationBundled": false,
   "directPackageCount": 5,

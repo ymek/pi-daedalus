@@ -11,7 +11,13 @@ import {
 } from "../extensions/goal/state.ts";
 import {
   activeGoalForSession,
+  activateLiveSessionCapability,
+  authenticatesLiveSessionCapability,
+  GOAL_WORKSPACE_BOUND_EVENT,
   goalSessionStatePath,
+  liveSessionCapability,
+  liveSessionIdentity,
+  retireLiveSessionCapability,
 } from "../extensions/shared/continuation.ts";
 
 type EventHandler = (...args: unknown[]) => unknown;
@@ -20,9 +26,45 @@ type Command = { handler: (args: string, ctx: unknown) => Promise<void> };
 
 const CONTROLLER_ENTRY = "elite-engineering-controller-state";
 
+test("live session identity follows the manager object, not its durable id", () => {
+  const managerA = {
+    getSessionFile: () => "/tmp/shared-durable-session.jsonl",
+    getSessionId: () => "shared-durable-session",
+  };
+  const managerB = {
+    getSessionFile: () => "/tmp/shared-durable-session.jsonl",
+    getSessionId: () => "shared-durable-session",
+  };
+  const firstA = liveSessionIdentity({ sessionManager: managerA } as never);
+  const freshWrapperA = liveSessionIdentity({ sessionManager: managerA } as never);
+  const firstB = liveSessionIdentity({ sessionManager: managerB } as never);
+
+  assert.equal(firstA, freshWrapperA);
+  assert.notEqual(firstA, firstB);
+  const capabilityA = liveSessionCapability({ sessionManager: managerA } as never);
+  assert.equal(
+    capabilityA,
+    liveSessionCapability({ sessionManager: managerA } as never),
+  );
+  assert.equal(authenticatesLiveSessionCapability(firstA, capabilityA), true);
+  assert.equal(authenticatesLiveSessionCapability(firstB, capabilityA), false);
+  retireLiveSessionCapability({ sessionManager: managerA } as never);
+  assert.equal(authenticatesLiveSessionCapability(firstA, capabilityA), false);
+  const renewedCapabilityA = activateLiveSessionCapability({
+    sessionManager: managerA,
+  } as never);
+  assert.notEqual(renewedCapabilityA, capabilityA);
+  assert.equal(
+    authenticatesLiveSessionCapability(firstA, renewedCapabilityA),
+    true,
+  );
+});
+
 function eventBus() {
   const handlers = new Map<string, Set<(value: unknown) => void>>();
+  const emitted: Array<{ name: string; value: unknown }> = [];
   return {
+    emitted,
     on(name: string, handler: (value: unknown) => void) {
       const current = handlers.get(name) ?? new Set<(value: unknown) => void>();
       current.add(handler);
@@ -30,6 +72,7 @@ function eventBus() {
       return () => current.delete(handler);
     },
     emit(name: string, value: unknown) {
+      emitted.push({ name, value });
       for (const handler of handlers.get(name) ?? []) handler(value);
     },
   };
@@ -150,6 +193,11 @@ test("goal_start exposes a same-turn workspace binding to Conductor before sessi
       undefined,
       ctx,
     );
+    const bindingEvent = events.emitted.find(
+      (event) => event.name === GOAL_WORKSPACE_BOUND_EVENT,
+    )?.value as { sessionId?: string; liveSessionId?: string } | undefined;
+    assert.equal(bindingEvent?.sessionId, sessionFile);
+    assert.equal(bindingEvent?.liveSessionId, liveSessionIdentity(ctx as never));
     assert.equal(
       pendingEntries.some(
         (entry) => entry.customType === "goal-workspace-binding",
@@ -343,8 +391,8 @@ test("active goal blocks a second controller and owns continuation", async () =>
     assert.equal(fieldsAfterDuplicate.iteration, "2");
     assert.equal(fieldsAfterDuplicate.last_continuation_leaf, leaf);
 
-    // A genuinely new leaf without measurable gate/evidence progress blocks
-    // immediately rather than queuing another model turn.
+    // A genuinely new leaf without measurable gate/evidence progress pauses
+    // continuation without queuing another model turn or terminalizing work.
     leaf = "leaf-2";
     await emit("agent_settled", {}, ctx);
     assert.equal(followUps(), 1);
@@ -356,7 +404,7 @@ test("active goal blocks a second controller and owns continuation", async () =>
     assert.equal(controllerStarts(), 0);
     assert.equal(
       goalModule.parseGoalFrontmatter(await readFile(goalPath, "utf8")).status,
-      "blocked",
+      "active",
     );
   } finally {
     await rm(cwd, { recursive: true, force: true });
@@ -435,22 +483,27 @@ test("reload replays of an already-continued leaf stay idempotent", async () => 
   const first = buildHarness();
   first.goalBind();
   first.controllerBind();
-  const ctxFor = (leafId: string) => ({
-    cwd,
-    hasUI: true,
-    isIdle: () => true,
-    sessionManager: {
-      getEntries: () => persistedEntries,
-      getLeafId: () => leafId,
-      getSessionFile: () => "/tmp/reload-session.jsonl",
-      getSessionId: () => "reload-session-id",
-    },
-    ui: {
-      confirm: async () => false,
-      notify: () => {},
-      setStatus() {},
-    },
-  });
+  let currentLeaf = "leaf-r1";
+  const liveSessionManager = {
+    getEntries: () => persistedEntries,
+    getLeafId: () => currentLeaf,
+    getSessionFile: () => "/tmp/reload-session.jsonl",
+    getSessionId: () => "reload-session-id",
+  };
+  const ctxFor = (leafId: string) => {
+    currentLeaf = leafId;
+    return {
+      cwd,
+      hasUI: true,
+      isIdle: () => true,
+      sessionManager: liveSessionManager,
+      ui: {
+        confirm: async () => false,
+        notify: () => {},
+        setStatus() {},
+      },
+    };
+  };
 
   try {
     await first.emit("agent_settled", {}, ctxFor("leaf-r1"));

@@ -6,7 +6,14 @@ import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { SkillStore } from "../store/skill-store.js";
+import type { SkillMutationFence, SkillStore } from "../store/skill-store.js";
+import {
+  resolveSkillStore,
+  type ProjectContextRef,
+  type SessionProjectContext,
+  type SessionProjectLease,
+  type SkillStoreRef,
+} from "../project-context.js";
 import type { SkillIndex, SkillResult, SkillScope } from "../types.js";
 import {
   Input,
@@ -442,6 +449,7 @@ export async function moveSelectedSkills(
   store: SkillMoveStore,
   skillIds: string[],
   targetScope: SkillScope,
+  fence: SkillMutationFence = {},
 ): Promise<SkillBatchActionResult> {
   const dedupedSkillIds = Array.from(new Set(skillIds));
   const currentSkills = await store.loadIndex();
@@ -467,7 +475,7 @@ export async function moveSelectedSkills(
 
   for (const skillId of dedupedSkillIds) {
     try {
-      const result = await store.move(skillId, targetScope);
+      const result = await store.move(skillId, targetScope, fence);
       if (result.success) {
         if (result.skillId === skillId && result.scope === targetScope) {
           unchanged.push(result);
@@ -501,6 +509,7 @@ export async function moveSelectedSkills(
 export async function deleteSelectedSkills(
   store: SkillDeleteStore,
   skillIds: string[],
+  fence: SkillMutationFence = {},
 ): Promise<SkillBatchActionResult> {
   const dedupedSkillIds = Array.from(new Set(skillIds));
   const currentSkills = await store.loadIndex();
@@ -517,7 +526,7 @@ export async function deleteSelectedSkills(
 
   for (const skillId of dedupedSkillIds) {
     try {
-      const result = await store.delete(skillId);
+      const result = await store.delete(skillId, fence);
       if (result.success) {
         successes.push(result);
       } else {
@@ -545,6 +554,7 @@ export async function confirmDeleteSelectedSkills(
   confirm: ConfirmDialog,
   store: SkillDeleteStore,
   skillIds: string[],
+  fence: SkillMutationFence = {},
 ): Promise<SkillBatchActionResult> {
   const currentSkills = await store.loadIndex();
   if (skillIds.length === 0) {
@@ -565,7 +575,7 @@ export async function confirmDeleteSelectedSkills(
     };
   }
 
-  return deleteSelectedSkills(store, skillIds);
+  return deleteSelectedSkills(store, skillIds, fence);
 }
 
 interface SkillsManagerCallbacks {
@@ -1258,10 +1268,33 @@ export class SkillsManagerModal implements Focusable {
   }
 }
 
-export function registerSkillsCommand(pi: ExtensionAPI, store: SkillStore): void {
+type SkillsCommandSessionContext = SessionProjectLease
+  & Partial<Pick<SessionProjectContext<unknown, SkillStore>, "skills">>;
+
+export function registerSkillsCommand(
+  pi: ExtensionAPI,
+  storeRef: SkillStoreRef,
+  captureContextLease?: (ctx?: ProjectContextRef) => SkillsCommandSessionContext | null,
+  isContextLeaseLive: (lease: SessionProjectLease) => boolean = () => true,
+): void {
   pi.registerCommand("memory-skills", {
     description: "Manage global, active-project, and loaded external procedural skills",
     handler: async (_args, ctx: ExtensionCommandContext) => {
+      const capturedLease = captureContextLease?.(ctx) ?? null;
+      const isInvocationLive = () => captureContextLease === undefined
+        || (capturedLease !== null && isContextLeaseLive(capturedLease));
+      const store = capturedLease && "skills" in capturedLease
+        ? capturedLease.skills ?? null
+        : resolveSkillStore(storeRef, ctx);
+      if (!store) {
+        ctx.ui.notify("Session project context is not ready.", "warning");
+        return;
+      }
+      if (!isInvocationLive()) {
+        ctx.ui.notify("Skill manager cancelled because its session context is no longer live.", "warning");
+        return;
+      }
+      const mutationFence: SkillMutationFence = { isLive: isInvocationLive };
       const getSkillCommands = (): SkillCommandInfo[] => {
         const readCommands = (owner: unknown): SkillCommandInfo[] | null => {
           try {
@@ -1280,18 +1313,19 @@ export function registerSkillsCommand(pi: ExtensionAPI, store: SkillStore): void
       };
 
       const managedSkills = await store.loadIndex();
+      if (!isInvocationLive()) {
+        ctx.ui.notify("Skill manager cancelled because its session context is no longer live.", "warning");
+        return;
+      }
       const loadedSkills = collectLoadedSkillsFromCommands(getSkillCommands());
       const initialRows = buildUnifiedSkillRows(managedSkills, loadedSkills);
       const projectName = store.getProjectName();
 
       if (ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
         const output = formatSkillsList(initialRows, projectName);
-        if (ctx.mode === "rpc") ctx.ui.notify(output, "info");
-        else pi.sendMessage({
-          customType: "memory-skills-output",
-          content: output,
-          display: true,
-        });
+        // Command UI is session-targeted; pi.sendMessage is extension-global
+        // and could leak stale output into a different live session.
+        ctx.ui.notify(output, "info");
         return;
       }
 
@@ -1304,8 +1338,8 @@ export function registerSkillsCommand(pi: ExtensionAPI, store: SkillStore): void
             theme,
             initialRows,
             {
-              moveSelected: (scope, skillIds) => moveSelectedSkills(store, skillIds, scope),
-              deleteSelected: (skillIds) => deleteSelectedSkills(store, skillIds),
+              moveSelected: (scope, skillIds) => moveSelectedSkills(store, skillIds, scope, mutationFence),
+              deleteSelected: (skillIds) => deleteSelectedSkills(store, skillIds, mutationFence),
               close: () => done(undefined),
               projectName,
             },
@@ -1326,7 +1360,9 @@ export function registerSkillsCommand(pi: ExtensionAPI, store: SkillStore): void
           },
         );
       } catch {
+        if (!isInvocationLive()) return;
         const latestManagedSkills = await store.loadIndex();
+        if (!isInvocationLive()) return;
         const latestRows = buildUnifiedSkillRows(
           latestManagedSkills,
           collectLoadedSkillsFromCommands(getSkillCommands()),
@@ -1335,6 +1371,7 @@ export function registerSkillsCommand(pi: ExtensionAPI, store: SkillStore): void
           "Interactive skills manager unavailable in this runtime; showing read-only list fallback.",
           "warning",
         );
+        if (!isInvocationLive()) return;
         ctx.ui.notify(formatSkillsList(latestRows, projectName), "info");
       }
     },

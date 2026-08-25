@@ -19,7 +19,15 @@ import {
   syncMemoryEntry,
 } from "../store/sqlite-memory-store.js";
 import { MEMORY_TOOL_DESCRIPTION } from "../constants.js";
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+import {
+  resolveProjectName,
+  resolveProjectStore,
+  type ProjectContextRef,
+  type ProjectNameRef,
+  type ProjectStoreRef,
+  type SessionProjectContext,
+  type SessionProjectLease,
+} from "../project-context.js";
 import type { MemoryCategory, MemoryResult } from "../types.js";
 import { normalizeMemoryLookupText } from "../store/memory-lookup.js";
 import { createSharedToolResultRenderer } from "./shared-output-view.js";
@@ -255,6 +263,8 @@ async function reconcileStoreScope(
 }
 
 type MemoryAction = "add" | "replace" | "remove";
+type MemoryToolSessionContext = SessionProjectLease
+  & Partial<Pick<SessionProjectContext<MemoryStore>, "store" | "projectName">>;
 
 type MemoryToolParams = {
   target: "memory" | "user" | "project" | "failure";
@@ -269,22 +279,28 @@ export function registerMemoryTool(
   projectStore: ProjectStoreRef,
   dbManager: DatabaseManager | null = null,
   projectName: ProjectNameRef = null,
+  captureContextLease?: (ctx?: ProjectContextRef) => MemoryToolSessionContext | null,
+  isContextLeaseLive: (lease: SessionProjectLease) => boolean = () => true,
 ): (candidate: MemoryStore | null) => void {
   const reconciledStores = new WeakSet<MemoryStore>();
-  const attachMutationObserver = (candidate: MemoryStore | null, isProjectStore = false): void => {
+  const attachMutationObserver = (
+    candidate: MemoryStore | null,
+    isProjectStore = false,
+    fixedProjectName: string | null = null,
+  ): void => {
     if (!candidate || reconciledStores.has(candidate) || typeof candidate.setMutationObserver !== "function") return;
     candidate.setMutationObserver((target, entries) =>
       reconcileStoreScope(
         entries,
         isProjectStore && target === "memory" ? "project" : target,
         dbManager,
-        resolveProjectName(projectName),
+        isProjectStore ? fixedProjectName : null,
       ),
     );
     reconciledStores.add(candidate);
   };
-  const configureProjectStore = (candidate: MemoryStore | null): void => {
-    attachMutationObserver(candidate, true);
+  const configureProjectStore = (candidate: MemoryStore | null, fixedProjectName: string | null = null): void => {
+    attachMutationObserver(candidate, true, fixedProjectName);
   };
   attachMutationObserver(store);
   configureProjectStore(resolveProjectStore(projectStore));
@@ -301,12 +317,23 @@ export function registerMemoryTool(
     action: MemoryAction,
     params: MemoryToolParams,
     signal?: AbortSignal,
+    ctx?: Parameters<Extract<ProjectStoreRef, (...args: any[]) => any>>[0],
   ) => {
+    const capturedLease = captureContextLease?.(ctx) ?? null;
     const { target: rawTarget, content, old_text, category, failure_reason } = params;
     const target = rawTarget === "project" ? "memory" : rawTarget;
-    const activeProjectStore = resolveProjectStore(projectStore);
-    const activeProjectName = resolveProjectName(projectName);
+    const activeProjectStore = capturedLease && "store" in capturedLease
+      ? capturedLease.store ?? null
+      : resolveProjectStore(projectStore, ctx);
+    const activeProjectName = capturedLease && "projectName" in capturedLease
+      ? capturedLease.projectName?.trim() || null
+      : resolveProjectName(projectName, ctx);
     const activeStore = rawTarget === "project" ? activeProjectStore : store;
+    const mutationFence = {
+      signal,
+      isLive: () => captureContextLease === undefined
+        || (capturedLease !== null && isContextLeaseLive(capturedLease)),
+    };
 
     if (rawTarget === "project" && !activeProjectStore) {
       return {
@@ -325,7 +352,7 @@ export function registerMemoryTool(
     }
 
     const store_ = activeStore!;
-    attachMutationObserver(store_);
+    attachMutationObserver(store_, rawTarget === "project", activeProjectName);
     let result: MemoryResult;
     let syncWarning: string | null = null;
     const syncHandled = reconciledStores.has(store_);
@@ -340,12 +367,12 @@ export function registerMemoryTool(
           result = await store_.addFailure(content, {
             category: memoryCategory,
             failureReason: failure_reason,
-          });
+          }, mutationFence);
           if (result.success && !syncHandled) {
             syncWarning = await syncAddToSqlite(rawTarget, content, memoryCategory, failure_reason, dbManager, activeProjectName);
           }
         } else {
-          result = await store_.add(target, content, signal);
+          result = await store_.add(target, content, signal, mutationFence);
           if (result.success && !syncHandled) {
             await syncEvictionsFromSqlite(rawTarget, result.evicted_entries, dbManager, activeProjectName);
             syncWarning = await syncAddToSqlite(rawTarget, content, undefined, undefined, dbManager, activeProjectName);
@@ -355,14 +382,14 @@ export function registerMemoryTool(
       case "replace":
         if (!old_text) throw new Error("old_text is required for 'replace' action.");
         if (!content) throw new Error("content is required for 'replace' action.");
-        result = await store_.replace(target, old_text, content);
+        result = await store_.replace(target, old_text, content, mutationFence);
         if (result.success && !syncHandled) {
           syncWarning = await syncReplaceToSqlite(rawTarget, old_text, content, dbManager, activeProjectName);
         }
         break;
       case "remove":
         if (!old_text) throw new Error("old_text is required for 'remove' action.");
-        result = await store_.remove(target, old_text);
+        result = await store_.remove(target, old_text, mutationFence);
         if (result.success && !syncHandled) {
           syncWarning = await syncRemoveFromSqlite(rawTarget, old_text, dbManager, activeProjectName);
         }
@@ -409,8 +436,8 @@ This action-specific tool accepts only the parameters listed in its schema.`;
       ],
       renderResult: createSharedToolResultRenderer(memoryResultView),
       parameters,
-      async execute(_toolCallId, params, signal) {
-        return executeAction(action, params as MemoryToolParams, signal);
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        return executeAction(action, params as MemoryToolParams, signal, ctx);
       },
     });
   };

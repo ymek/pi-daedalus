@@ -29,6 +29,46 @@ test("umbrella declares every pinned Pi package as a bundled dependency", async 
   );
 });
 
+test("install-script policy permits only pinned reviewed dependency scripts", async () => {
+  const pkg = await json(join(root, "package.json"));
+  const hermes = await json(join(root, "packages/pi-hermes-memory/package.json"));
+  assert.equal(hermes.dependencies?.["better-sqlite3"], "^13.0.3");
+  assert.deepEqual(pkg.allowScripts, {
+    "@google/genai@1.52.0": true,
+    "better-sqlite3@13.0.3": true,
+    "protobufjs@7.6.5": true,
+  });
+});
+
+test("clean-install rejects every unreviewed dependency script", async () => {
+  const script = await readFile(join(root, "scripts/test-clean-install.mjs"), "utf8");
+  assert.match(script, /\["ci", "--strict-allow-scripts",/);
+  assert.match(script, /\[\s*"install",\s*"--strict-allow-scripts",/);
+});
+
+test("npm warning exceptions are exact, versioned, and dev-only", async () => {
+  const policy = await json(join(root, "policies/npm-warning-exceptions.json"));
+  assert.deepEqual(policy, {
+    schemaVersion: 1,
+    exceptions: [
+      {
+        package: "node-domexception",
+        version: "1.0.0",
+        message:
+          "deprecated node-domexception@1.0.0: Use your platform's native DOMException instead",
+        expectedOccurrences: 2,
+        scope: "development-only",
+        dependencyPaths: [
+          "@earendil-works/pi-ai@0.84.3 > @google/genai@1.52.0 > google-auth-library > gaxios > node-fetch@3.3.2 > fetch-blob@3.2.0 > node-domexception@1.0.0",
+          "@earendil-works/pi-coding-agent@0.84.2 > @earendil-works/pi-ai@0.84.2 > @google/genai@1.52.0 > google-auth-library > gaxios > node-fetch@3.3.2 > fetch-blob@3.2.0 > node-domexception@1.0.0",
+        ],
+        rationale:
+          "Both Pi development dependencies still pin node-fetch 3 through Google authentication; the packed runtime excludes these host development packages.",
+      },
+    ],
+  });
+});
+
 test("umbrella manifest exposes only the lean default runtime resources", async () => {
   const pkg = await json(join(root, "package.json"));
   const serialized = JSON.stringify(pkg.pi);

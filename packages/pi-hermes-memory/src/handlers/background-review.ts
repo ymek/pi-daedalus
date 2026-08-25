@@ -21,6 +21,7 @@ import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
 import { runDirectMemoryCompletion, usesDirectTransport, type DirectReviewResult } from "./review-memory-ops.js";
 
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+import { hermesSessionKey } from "../session-identity.js";
 export interface BackgroundReviewOptions {
   dbManager?: DatabaseManager | null;
   projectName?: ProjectNameRef;
@@ -141,22 +142,47 @@ export function setupBackgroundReview(
   const execChild = options.deps?.execChildPrompt ?? execChildPrompt;
   const onReviewSettled = options.deps?.onReviewSettled;
 
-  let turnsSinceReview = 0;
-  let toolCallsSinceReview = 0;
-  let userTurnCount = 0;
-  let reviewInProgress = false;
+  type ReviewState = {
+    turnsSinceReview: number;
+    toolCallsSinceReview: number;
+    userTurnCount: number;
+    reviewInProgress: boolean;
+    generation: number;
+    abort: AbortController | null;
+    work: Promise<void> | null;
+  };
+  const states = new Map<string, ReviewState>();
+  const stateFor = (ctx: ExtensionContext): ReviewState => {
+    const key = hermesSessionKey(ctx);
+    let state = states.get(key);
+    if (!state) {
+      state = {
+        turnsSinceReview: 0,
+        toolCallsSinceReview: 0,
+        userTurnCount: 0,
+        reviewInProgress: false,
+        generation: 1,
+        abort: null,
+        work: null,
+      };
+      states.set(key, state);
+    }
+    return state;
+  };
 
-  pi.on("message_end", async (event, _ctx) => {
+  pi.on("message_end", async (event, ctx) => {
     if (event.message.role === "user") {
-      userTurnCount++;
+      stateFor(ctx).userTurnCount++;
     }
   });
 
   pi.on("turn_end", async (event, ctx) => {
-    turnsSinceReview++;
+    const key = hermesSessionKey(ctx);
+    const state = stateFor(ctx);
+    state.turnsSinceReview++;
 
     if (!config.reviewEnabled) return;
-    if (reviewInProgress) return;
+    if (state.reviewInProgress) return;
 
     try {
       const msg = event.message;
@@ -165,7 +191,7 @@ export function setupBackgroundReview(
         if (Array.isArray(content)) {
           for (const block of content) {
             if (block && typeof block === "object" && block.type === "toolCall") {
-              toolCallsSinceReview++;
+              state.toolCallsSinceReview++;
             }
           }
         }
@@ -174,32 +200,36 @@ export function setupBackgroundReview(
       // If we can't count tool calls, fall back to turn-based only
     }
 
-    const turnThresholdMet = turnsSinceReview >= config.nudgeInterval;
-    const toolCallThresholdMet = toolCallsSinceReview >= config.nudgeToolCalls;
+    const turnThresholdMet = state.turnsSinceReview >= config.nudgeInterval;
+    const toolCallThresholdMet = state.toolCallsSinceReview >= config.nudgeToolCalls;
 
     if (!turnThresholdMet && !toolCallThresholdMet) return;
-    if (userTurnCount < 3) return;
+    if (state.userTurnCount < 3) return;
 
-    turnsSinceReview = 0;
-    toolCallsSinceReview = 0;
-    reviewInProgress = true;
+    state.turnsSinceReview = 0;
+    state.toolCallsSinceReview = 0;
+    state.reviewInProgress = true;
+    const generation = state.generation;
+    const abort = new AbortController();
+    state.abort = abort;
+    const isLive = () => states.get(key) === state && state.generation === generation && !abort.signal.aborted;
 
     let allParts: string[] = [];
     try {
       const entries = ctx.sessionManager.getBranch();
       allParts = collectMessageParts(entries);
     } catch {
-      reviewInProgress = false;
+      state.reviewInProgress = false;
       return;
     }
     if (allParts.length < 4) {
-      reviewInProgress = false;
+      state.reviewInProgress = false;
       return;
     }
 
     const parts = applyRecentMessageLimit(allParts, config.reviewRecentMessages);
-    const activeProjectStore = resolveProjectStore(projectStore);
-    const activeProjectName = resolveProjectName(projectName);
+    const activeProjectStore = resolveProjectStore(projectStore, ctx);
+    const activeProjectName = resolveProjectName(projectName, ctx);
     const promptInput: ReviewPromptInput = {
       parts,
       currentMemory: store.getMemoryEntries().join("\n§\n"),
@@ -211,12 +241,16 @@ export function setupBackgroundReview(
     const directPrompt = buildDirectReviewUserPrompt(promptInput);
 
     const finishReview = () => {
-      reviewInProgress = false;
+      if (states.get(key) === state && state.generation === generation) {
+        state.reviewInProgress = false;
+        state.abort = null;
+        state.work = null;
+      }
       onReviewSettled?.();
     };
 
     const notifyIfSaved = (saved: boolean) => {
-      if (saved) {
+      if (saved && isLive()) {
         ctx.ui.notify("💾 Memory auto-reviewed and updated", "info");
       }
     };
@@ -239,10 +273,14 @@ export function setupBackgroundReview(
               ].join("\n"),
               config,
               timeoutMs: 120000,
+              signal: abort.signal,
+              isLive,
             },
             dbManager,
             activeProjectName,
           );
+
+          if (!isLive()) return;
 
           if (directResult.ok) {
             notifyIfSaved(shouldNotifyDirect(directResult));
@@ -257,15 +295,22 @@ export function setupBackgroundReview(
             directResult.error,
           ].filter(Boolean).join(": ");
         } catch (error) {
+          if (!isLive()) return;
           directFailure = diagnosticDetail(error);
         }
       }
 
       let subprocessResult: { code: number; stdout?: string; stderr?: string };
       try {
-        subprocessResult = await runSubprocessReview(pi, subprocessPrompt, config, execChild, ctx);
+        subprocessResult = await runSubprocessReview(
+          pi,
+          subprocessPrompt,
+          config,
+          execChild,
+          { cwd: ctx.cwd, model: ctx.model, signal: abort.signal },
+        );
       } catch (error) {
-        if (directFailure) {
+        if (directFailure && isLive()) {
           ctx.ui.notify(
             `Memory auto-review failed in both transports. Direct: ${diagnosticDetail(directFailure)}. `
               + `Subprocess: ${diagnosticDetail(error)}. Check the active model/provider or set llmModelOverride.`,
@@ -275,9 +320,11 @@ export function setupBackgroundReview(
         return;
       }
 
+      if (!isLive()) return;
+
       if (subprocessResult.code === 0) {
         notifyIfSaved(shouldNotifySubprocess(subprocessResult.stdout));
-      } else if (directFailure) {
+      } else if (directFailure && isLive()) {
         const subprocessDetail = subprocessResult.stderr?.trim() || subprocessResult.stdout?.trim()
           || `exit code ${subprocessResult.code}`;
         ctx.ui.notify(
@@ -288,10 +335,25 @@ export function setupBackgroundReview(
       }
     };
 
-    runReview()
+    const work = runReview()
       .catch(() => {
         // Best-effort only; transport failures are diagnosed after both paths settle.
       })
       .finally(finishReview);
+    state.work = work;
+  });
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    const key = hermesSessionKey(ctx);
+    const state = states.get(key);
+    if (!state) return;
+    state.generation++;
+    state.abort?.abort();
+    try {
+      await state.work;
+    } catch {
+      // Review is best-effort, but its writes must settle before this session exits.
+    }
+    states.delete(key);
   });
 }

@@ -85,6 +85,16 @@ function resolveWorktreeCommonDir(worktreeRoot: string, dotGitFile: string): str
 
 const repoRootCache = new Map<string, string | null>();
 
+export function canonicalProjectRoot(cwd: string): string {
+  let resolved = path.resolve(cwd);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // A deleted or not-yet-created cwd still has a deterministic absolute identity.
+  }
+  return findGitRepoRoot(resolved) ?? resolved;
+}
+
 /**
  * Detect project from the current working directory.
  *

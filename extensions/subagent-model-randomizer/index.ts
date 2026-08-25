@@ -22,6 +22,7 @@ import {
   type ModelCooldown,
   type ModelFailureClass,
 } from "../shared/runtime-preferences.ts";
+import { liveSessionIdentity } from "../shared/continuation.ts";
 
 type Thinking = "low" | "medium" | "high";
 type ModelPool = { models: readonly string[]; thinking: Thinking };
@@ -435,21 +436,83 @@ function activeCooldowns(profile: RuntimeProfile): Record<string, ModelCooldown>
 
 export default function subagentModelRandomizer(pi: ExtensionAPI): void {
   const childProcess = process.env.PI_SUBAGENT_CHILD === "1";
-  const initialPreferences = readRuntimePreferences();
-  let modelAuto = !childProcess && initialPreferences.modelAuto;
-  let modelFailover = !childProcess && initialPreferences.modelFailover;
-  let selectingInternally = false;
-  let activeAutoModel: string | undefined;
-  let pendingFailover = false;
   const profile = runtimeProfile();
-  let parentBag: ShuffledBag<string> | undefined;
-  let parentBagSignature = "";
+  type SessionRuntime = {
+    generation: number;
+    ctx: ExtensionContext;
+    registered: boolean;
+    modelAuto: boolean;
+    modelFailover: boolean;
+    /** Model actually active in this session, from Pi's model event/context. */
+    activeAutoModel?: string;
+    /** Last model selected by automatic parent routing for status output. */
+    recommendedAutoModel?: string;
+    pendingFailover: boolean;
+    parentBag?: ShuffledBag<string>;
+    parentBagSignature: string;
+    pendingSelection?: "auto" | "failover";
+  };
+  const runtimes = new Map<string, SessionRuntime>();
+  // Managers are host-owned objects. A weak tombstone fences late callbacks
+  // without retaining every completed session identity for process lifetime.
+  const tombstones = new WeakSet<object>();
+  let nextGeneration = 0;
 
-  function updateAutoStatus(ctx: ExtensionContext): void {
-    let suffix = `model:auto ${modelAuto ? "ON" : "OFF"} · failover ${modelFailover ? "ON" : "OFF"}`;
+  function runtimeKey(ctx: ExtensionContext): string {
+    return liveSessionIdentity(ctx);
+  }
+
+  function newRuntime(
+    ctx: ExtensionContext,
+    registered: boolean,
+  ): SessionRuntime {
+    const preferences = readRuntimePreferences();
+    return {
+      generation: ++nextGeneration,
+      ctx,
+      registered,
+      modelAuto: !childProcess && preferences.modelAuto,
+      modelFailover: !childProcess && preferences.modelFailover,
+      activeAutoModel: ctx.model
+        ? `${ctx.model.provider}/${ctx.model.id}`
+        : undefined,
+      pendingFailover: false,
+      parentBagSignature: "",
+    };
+  }
+
+  function runtimeFor(ctx: ExtensionContext): SessionRuntime {
+    const key = runtimeKey(ctx);
+    const current = runtimes.get(key);
+    if (current) return current;
+    if (tombstones.has(ctx.sessionManager as object))
+      throw new Error("The model-routing session has already shut down.");
+    const created = newRuntime(ctx, false);
+    runtimes.set(key, created);
+    return created;
+  }
+
+  function liveRuntime(ctx: ExtensionContext): SessionRuntime | undefined {
+    return runtimes.get(runtimeKey(ctx));
+  }
+
+  function isCurrent(runtime: SessionRuntime): boolean {
+    const current = runtimes.get(runtimeKey(runtime.ctx));
+    return (
+      current === runtime && current.generation === runtime.generation
+    );
+  }
+
+  function updateAutoStatus(
+    ctx: ExtensionContext,
+    runtime: SessionRuntime,
+  ): void {
+    let suffix = `model:auto ${runtime.modelAuto ? "ON" : "OFF"} · failover ${runtime.modelFailover ? "ON" : "OFF"}`;
     if (childProcess) suffix = "model routing: PARENT-ONLY";
-    else if (modelAuto)
-      suffix = `model:auto · ${activeAutoModel ?? "selecting"} · failover ON`;
+    else if (runtime.pendingSelection)
+      suffix = `model:auto ${runtime.modelAuto ? "ON" : "OFF"} · failover ${runtime.modelFailover ? "ON" : "OFF"} · ${runtime.pendingSelection} pending`;
+    else if (runtime.modelAuto)
+      suffix = `model:auto · selected ${runtime.recommendedAutoModel ?? "selecting"}${runtime.activeAutoModel ? ` · active ${runtime.activeAutoModel}` : ""} · failover ON`;
     ctx.ui.setStatus("model-auto", suffix);
   }
 
@@ -467,13 +530,18 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
     });
   }
 
-  async function selectParentModel(ctx: ExtensionContext): Promise<boolean> {
+  async function selectParentModel(
+    ctx: ExtensionContext,
+    runtime: SessionRuntime,
+  ): Promise<boolean> {
+    if (!isCurrent(runtime)) return false;
     const candidates = parentCandidates(ctx);
     if (candidates.length === 0) {
-      modelAuto = false;
-      activeAutoModel = undefined;
+      runtime.modelAuto = false;
+      runtime.recommendedAutoModel = undefined;
+      runtime.pendingSelection = undefined;
       updateRuntimePreferences({ modelAuto: false });
-      updateAutoStatus(ctx);
+      updateAutoStatus(ctx, runtime);
       ctx.ui.notify(
         "Model auto-selection is unavailable: no authenticated pool model is available.",
         "warning",
@@ -484,32 +552,45 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
       candidates.map((model) => [`${model.provider}/${model.id}`, model]),
     );
     const signature = [...byId.keys()].sort().join("\n");
-    if (!parentBag || signature !== parentBagSignature) {
-      parentBag = createShuffledBag([...byId.keys()]);
-      parentBagSignature = signature;
+    if (!runtime.parentBag || signature !== runtime.parentBagSignature) {
+      runtime.parentBag = createShuffledBag([...byId.keys()]);
+      runtime.parentBagSignature = signature;
     }
 
     for (let attempt = 0; attempt < candidates.length; attempt += 1) {
-      const id = parentBag.next();
-      const model = id ? byId.get(id) : undefined;
-      if (!id || !model) continue;
-      selectingInternally = true;
+      const id = runtime.parentBag.next();
+      if (!id || !byId.has(id)) continue;
+      const model = byId.get(id);
+      if (!model) continue;
+      // Pi creates one ExtensionRunner per AgentSession and binds this API's
+      // setters to that runner's session. Check our generation around the
+      // asynchronous auth/model operation so a retired runner never updates
+      // this runtime's post-selection state.
+      runtime.pendingSelection = "auto";
       try {
-        if (!(await pi.setModel(model))) continue;
-        pi.setThinkingLevel("medium");
-        activeAutoModel = id;
-        pendingFailover = false;
-        updateAutoStatus(ctx);
-        return true;
-      } finally {
-        selectingInternally = false;
+        const selected = await pi.setModel(model);
+        if (!isCurrent(runtime)) return false;
+        if (!selected) continue;
+        pi.setThinkingLevel(PARENT_POOL.thinking);
+        if (!isCurrent(runtime)) return false;
+      } catch {
+        if (!isCurrent(runtime)) return false;
+        continue;
       }
+      runtime.activeAutoModel = id;
+      runtime.recommendedAutoModel = id;
+      runtime.pendingFailover = false;
+      runtime.pendingSelection = undefined;
+      updateAutoStatus(ctx, runtime);
+      ctx.ui.notify(`Model auto selected ${id}.`, "info");
+      return true;
     }
 
-    modelAuto = false;
-    activeAutoModel = undefined;
+    runtime.modelAuto = false;
+    runtime.recommendedAutoModel = undefined;
+    runtime.pendingSelection = undefined;
     updateRuntimePreferences({ modelAuto: false });
-    updateAutoStatus(ctx);
+    updateAutoStatus(ctx, runtime);
     ctx.ui.notify(
       "Model auto-selection is unavailable: every authenticated candidate failed selection.",
       "warning",
@@ -517,9 +598,15 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
     return false;
   }
 
-  async function selectParentFallback(ctx: ExtensionContext): Promise<boolean> {
+  async function selectParentFallback(
+    ctx: ExtensionContext,
+    runtime: SessionRuntime,
+  ): Promise<boolean> {
+    if (!isCurrent(runtime)) return false;
     const cooldowns = activeCooldowns(profile);
-    const current = activeAutoModel ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+    const current =
+      runtime.activeAutoModel ??
+      (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
     const candidates = PARENT_FAILOVER_MODELS.flatMap((id) => {
       const model = ctx.modelRegistry
         .getAvailable()
@@ -534,20 +621,27 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
       return [{ id, model }];
     });
     for (const { id, model } of candidates) {
-      selectingInternally = true;
+      runtime.pendingSelection = "failover";
       try {
-        if (!(await pi.setModel(model))) continue;
-        pi.setThinkingLevel(id.endsWith("gpt-5.6-sol") ? "high" : "medium");
-        activeAutoModel = id;
-        pendingFailover = false;
-        updateAutoStatus(ctx);
-        ctx.ui.notify(`Model failover selected ${id}.`, "warning");
-        return true;
-      } finally {
-        selectingInternally = false;
+        const selected = await pi.setModel(model);
+        if (!isCurrent(runtime)) return false;
+        if (!selected) continue;
+        pi.setThinkingLevel(PARENT_POOL.thinking);
+        if (!isCurrent(runtime)) return false;
+      } catch {
+        if (!isCurrent(runtime)) return false;
+        continue;
       }
+      runtime.activeAutoModel = id;
+      runtime.recommendedAutoModel = id;
+      runtime.pendingFailover = false;
+      runtime.pendingSelection = undefined;
+      updateAutoStatus(ctx, runtime);
+      ctx.ui.notify(`Model failover selected ${id}.`, "warning");
+      return true;
     }
-    pendingFailover = false;
+    runtime.pendingFailover = false;
+    runtime.pendingSelection = undefined;
     ctx.ui.notify(
       "Model failover could not find another authenticated, non-cooled-down model.",
       "error",
@@ -558,14 +652,22 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
   function armFailover(
     classification: ModelFailureClass | undefined,
     evidence: string,
+    ctx: ExtensionContext,
   ): void {
-    if ((!modelAuto && !modelFailover) || !activeAutoModel || !classification) return;
-    const key = cooldownKey(profile, activeAutoModel);
+    const runtime = liveRuntime(ctx);
+    if (!runtime) return;
+    if (
+      (!runtime.modelAuto && !runtime.modelFailover) ||
+      !runtime.activeAutoModel ||
+      !classification
+    )
+      return;
+    const key = cooldownKey(profile, runtime.activeAutoModel);
     updateRuntimePreferencesWith((preferences) => {
       const prior = preferences.modelCooldowns[key];
       const cooldown = createModelCooldown(
         profile,
-        activeAutoModel!,
+        runtime.activeAutoModel!,
         classification,
         evidence,
         prior?.attempts ?? 0,
@@ -578,9 +680,11 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
         },
       };
     });
-    pendingFailover = true;
-    parentBag = undefined;
-    parentBagSignature = "";
+    runtime.pendingFailover = true;
+    runtime.pendingSelection = "failover";
+    runtime.parentBag = undefined;
+    runtime.parentBagSignature = "";
+    updateAutoStatus(ctx, runtime);
   }
 
   function assistantFailureClass(event: unknown): ModelFailureClass | undefined {
@@ -604,6 +708,7 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
     description:
       "Control optional parent rotation and always-separate transient failover: on, off, next, failover-on, failover-off, status, cooldowns, clear-cooldowns",
     handler: async (args, ctx) => {
+      const runtime = runtimeFor(ctx);
       const action = args.trim().toLowerCase() || "status";
       if (
         !new Set([
@@ -656,74 +761,114 @@ export default function subagentModelRandomizer(pi: ExtensionAPI): void {
             ),
           ),
         }));
-        parentBag = undefined;
-        parentBagSignature = "";
+        runtime.parentBag = undefined;
+        runtime.parentBagSignature = "";
         ctx.ui.notify(`Cleared ${profile} model cooldowns.`, "info");
         return;
       }
       if (action === "off") {
-        modelAuto = false;
-        pendingFailover = false;
+        runtime.modelAuto = false;
+        runtime.pendingFailover = false;
+        runtime.pendingSelection = undefined;
         updateRuntimePreferences({ modelAuto: false });
       } else if (action === "on" || action === "next") {
-        modelAuto = true;
-        modelFailover = true;
+        runtime.modelAuto = true;
+        runtime.modelFailover = true;
         updateRuntimePreferences({ modelAuto: true, modelFailover: true });
-        if (!(await selectParentModel(ctx))) return;
+        if (!(await selectParentModel(ctx, runtime))) return;
       } else if (action === "failover-on") {
-        modelFailover = true;
+        runtime.modelFailover = true;
         updateRuntimePreferences({ modelFailover: true });
       } else if (action === "failover-off") {
-        modelFailover = false;
-        pendingFailover = false;
+        runtime.modelFailover = false;
+        runtime.pendingFailover = false;
+        runtime.pendingSelection = undefined;
         updateRuntimePreferences({ modelFailover: false });
       }
-      updateAutoStatus(ctx);
+      updateAutoStatus(ctx, runtime);
       ctx.ui.notify(
-        `Model rotation is ${modelAuto ? "ON" : "OFF"}; transient failover is ${modelFailover ? "ON" : "OFF"}.`,
+        `Model rotation is ${runtime.modelAuto ? "ON" : "OFF"}; transient failover is ${runtime.modelFailover ? "ON" : "OFF"}.`,
         "info",
       );
     },
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    const preferences = readRuntimePreferences();
-    modelAuto = !childProcess && preferences.modelAuto;
-    modelFailover = !childProcess && preferences.modelFailover;
-    activeAutoModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-    updateAutoStatus(ctx);
-    if (modelAuto) await selectParentModel(ctx);
+    const key = runtimeKey(ctx);
+    tombstones.delete(ctx.sessionManager as object);
+    const existing = runtimes.get(key);
+    const runtime =
+      existing && !existing.registered
+        ? existing
+        : newRuntime(ctx, true);
+    runtime.ctx = ctx;
+    runtime.registered = true;
+    runtimes.set(key, runtime);
+    updateAutoStatus(ctx, runtime);
+    if (runtime.modelAuto) await selectParentModel(ctx, runtime);
   });
 
   pi.on("model_select", (event, ctx) => {
-    activeAutoModel = `${event.model.provider}/${event.model.id}`;
-    if (selectingInternally || event.source === "restore") return;
-    pendingFailover = false;
-    if (modelAuto) {
-      modelAuto = false;
+    const runtime = liveRuntime(ctx);
+    if (!runtime) return;
+    runtime.activeAutoModel = `${event.model.provider}/${event.model.id}`;
+    if (event.source === "restore") return;
+    // A setter initiated by this runtime emits model_select before its await
+    // resolves. It is automatic selection, not a manual opt-out.
+    if (runtime.pendingSelection) return;
+    runtime.pendingFailover = false;
+    runtime.pendingSelection = undefined;
+    if (runtime.modelAuto) {
+      runtime.modelAuto = false;
       updateRuntimePreferences({ modelAuto: false });
     }
-    updateAutoStatus(ctx);
+    updateAutoStatus(ctx, runtime);
   });
 
-  pi.on("after_provider_response", (event) => {
+  pi.on("after_provider_response", (event, ctx) => {
     const classification = classifyModelFailure({ status: event.status });
-    armFailover(classification, `http-${event.status}`);
+    armFailover(classification, `http-${event.status}`, ctx);
   });
 
-  pi.on("turn_end", (event) => {
+  pi.on("turn_end", (event, ctx) => {
     const classification = assistantFailureClass(event);
-    armFailover(classification, `assistant-${classification ?? "unknown"}`);
+    armFailover(
+      classification,
+      `assistant-${classification ?? "unknown"}`,
+      ctx,
+    );
   });
 
   pi.on("turn_start", async (_event, ctx) => {
-    if (!pendingFailover) return;
-    if (modelAuto) await selectParentModel(ctx);
-    else if (modelFailover) await selectParentFallback(ctx);
+    const runtime = liveRuntime(ctx);
+    if (!runtime) return;
+    if (runtime.pendingFailover) {
+      await selectParentFallback(ctx, runtime);
+      return;
+    }
+    if (runtime.pendingSelection) await selectParentModel(ctx, runtime);
+  });
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    const key = runtimeKey(ctx);
+    runtimes.delete(key);
+    tombstones.add(ctx.sessionManager as object);
+    ctx.ui.setStatus("model-auto", undefined);
   });
 
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName !== "subagent") return;
+    // A host may deliver tool_call before session_start, so create the normal
+    // provisional runtime when needed. runtimeFor fails closed for a manager
+    // that has already retired, preventing a late callback from rewriting a
+    // launch belonging to a dead session.
+    let runtime: SessionRuntime;
+    try {
+      runtime = runtimeFor(ctx);
+    } catch {
+      return;
+    }
+    if (!isCurrent(runtime)) return;
     // SAFETY: Pi exposes custom-tool input as an unknown schema result. This
     // extension reads and mutates only documented subagent launch fields.
     const input = event.input as unknown as SubagentInput;

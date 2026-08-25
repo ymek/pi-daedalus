@@ -13,26 +13,73 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cleanInstallEnvironment } from "./lib/clean-install-environment.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const temporary = mkdtempSync(join(tmpdir(), "pi-developer-clean-install-"));
 const source = join(temporary, "source");
 const deploy = join(temporary, "deploy");
+const isolatedHome = join(temporary, "home");
+const isolatedAgent = join(isolatedHome, ".pi", "agent");
 const excludedRoots = new Set([".git", ".pi", "node_modules"]);
+const npmWarningPolicy = JSON.parse(
+  readFileSync(join(root, "policies", "npm-warning-exceptions.json"), "utf8"),
+);
+
+mkdirSync(isolatedHome, { recursive: true, mode: 0o700 });
+writeFileSync(join(isolatedHome, ".npmrc"), "", { mode: 0o600 });
+writeFileSync(join(isolatedHome, ".gitconfig"), "", { mode: 0o600 });
+const isolatedEnvironment = cleanInstallEnvironment(process.env, {
+  home: isolatedHome,
+  agentDir: isolatedAgent,
+});
+
+function assertExpectedNpmWarnings(stderr, exceptions) {
+  const warningMessages = stderr
+    .split(/\r?\n/)
+    .filter((line) => /^npm\s+warn\s+/i.test(line))
+    .map((line) => line.replace(/^npm\s+warn\s+/i, ""));
+  const expected = new Map(
+    exceptions.map((exception) => [
+      exception.message,
+      exception.expectedOccurrences,
+    ]),
+  );
+  const observed = new Map();
+  for (const message of warningMessages) {
+    if (!expected.has(message))
+      throw new Error(`Unapproved npm warning: ${message}`);
+    observed.set(message, (observed.get(message) ?? 0) + 1);
+  }
+  for (const [message, count] of expected) {
+    if ((observed.get(message) ?? 0) !== count)
+      throw new Error(
+        `Expected npm warning ${JSON.stringify(message)} ${count} time(s), observed ${observed.get(message) ?? 0}.`,
+      );
+  }
+}
 
 function run(command, args, options = {}) {
+  const inspectNpmWarnings = options.npmWarnings !== undefined;
   const result = spawnSync(command, args, {
     cwd: options.cwd,
-    env: { ...process.env, PI_SUBAGENT_CHILD: "0", ...options.env },
+    env: isolatedEnvironment,
     encoding: "utf8",
     maxBuffer: 128 * 1024 * 1024,
-    stdio: options.capture ? "pipe" : "inherit",
+    stdio: options.capture || inspectNpmWarnings ? "pipe" : "inherit",
   });
   if (result.error) throw result.error;
   if (result.status !== 0)
     throw new Error(
       `${command} ${args.join(" ")} failed (${result.status})\n${result.stdout ?? ""}${result.stderr ?? ""}`,
     );
+  if (inspectNpmWarnings) {
+    assertExpectedNpmWarnings(result.stderr ?? "", options.npmWarnings);
+    if (!options.capture) {
+      process.stdout.write(result.stdout ?? "");
+      process.stderr.write(result.stderr ?? "");
+    }
+  }
   return result.stdout ?? "";
 }
 
@@ -61,10 +108,17 @@ try {
     cwd: source,
   });
 
-  run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: source });
+  run("npm", ["ci", "--strict-allow-scripts", "--no-audit", "--no-fund"], {
+    cwd: source,
+    npmWarnings: npmWarningPolicy.exceptions,
+  });
   run("npm", ["test"], { cwd: source });
   const packed = JSON.parse(
-    run("npm", ["pack", "--json"], { cwd: source, capture: true }),
+    run("npm", ["pack", "--json"], {
+      cwd: source,
+      capture: true,
+      npmWarnings: [],
+    }),
   );
   const tarball = join(source, packed[0]?.filename ?? "");
   if (!existsSync(tarball)) throw new Error("npm pack produced no tarball");
@@ -76,11 +130,26 @@ try {
   );
   run(
     "npm",
-    ["install", "--omit=dev", "--no-audit", "--no-fund", tarball],
-    { cwd: deploy },
+    [
+      "install",
+      "--strict-allow-scripts",
+      "--omit=dev",
+      "--no-audit",
+      "--no-fund",
+      tarball,
+    ],
+    { cwd: deploy, npmWarnings: [] },
   );
 
   const installed = packagePath(deploy, "pi-developer-packages");
+  run(
+    process.execPath,
+    [
+      "-e",
+      "const Database = require('better-sqlite3'); const database = new Database(':memory:'); const row = database.prepare('select 1 as value').get(); database.close(); if (row.value !== 1) process.exit(1);",
+    ],
+    { cwd: installed },
+  );
   const installedManifest = JSON.parse(
     readFileSync(join(installed, "package.json"), "utf8"),
   );
@@ -112,13 +181,12 @@ try {
     cwd: installed,
   });
 
-  const doctorAgent = join(temporary, "doctor-agent");
   run(
     process.execPath,
     ["scripts/bootstrap-pi.mjs", "--apply", "--skip-install"],
-    { cwd: installed, env: { PI_CODING_AGENT_DIR: doctorAgent } },
+    { cwd: installed },
   );
-  const doctorSettingsPath = join(doctorAgent, "settings.json");
+  const doctorSettingsPath = join(isolatedAgent, "settings.json");
   const doctorSettings = JSON.parse(readFileSync(doctorSettingsPath, "utf8"));
   doctorSettings.packages = [installed];
   writeFileSync(
@@ -128,7 +196,6 @@ try {
   );
   run(process.execPath, ["scripts/doctor-portable.mjs"], {
     cwd: installed,
-    env: { PI_CODING_AGENT_DIR: doctorAgent },
   });
   process.stdout.write(
     `${JSON.stringify({ cleanInstall: "passed", packedBytes: statSync(tarball).size }, null, 2)}\n`,

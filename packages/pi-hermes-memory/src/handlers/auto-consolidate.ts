@@ -13,7 +13,15 @@
  * The subprocess child process modifies files on disk, so the parent MUST
  * reload from disk after a subprocess-based consolidation completes.
  */
-import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+import {
+  resolveProjectName,
+  resolveProjectStore,
+  type ProjectContextRef,
+  type ProjectNameRef,
+  type ProjectStoreRef,
+  type SessionProjectContext,
+  type SessionProjectLease,
+} from "../project-context.js";
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -187,7 +195,16 @@ export async function triggerConsolidation(
   dbManager: DatabaseManager | null = null,
   projectName?: string | null,
   deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
+  isLive?: () => boolean,
 ): Promise<ConsolidationResult> {
+  const invocationLive = () => !signal?.aborted && (!isLive || isLive());
+  if (!invocationLive()) {
+    return {
+      consolidated: false,
+      deferred: true,
+      error: "session context is no longer live — consolidation was cancelled before commit",
+    };
+  }
   const entries = entriesForTarget(store, target);
   const currentContent = entries.join(ENTRY_DELIMITER);
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
@@ -209,6 +226,7 @@ export async function triggerConsolidation(
           config: llmConfig,
           timeoutMs,
           signal,
+          isLive: invocationLive,
           requireAtomicShrink: true,
           expectedTarget: toolTarget,
         },
@@ -226,9 +244,30 @@ export async function triggerConsolidation(
     }
   }
 
+  // A lease-bound command cannot safely delegate its commit to a separate Pi
+  // process: idle command contexts may not expose an AbortSignal, and the
+  // subprocess cannot evaluate the captured SessionProjectLease at its own
+  // memory-write boundary. Fail closed instead of allowing a retired session
+  // to mutate disk. Automatic consolidation has no command lease and retains
+  // the existing subprocess path.
+  if (isLive) {
+    return {
+      consolidated: false,
+      deferred: true,
+      error: "lease-bound consolidation declined direct completion; unfenced subprocess fallback was not started",
+    };
+  }
+
   let lock: ConsolidationLock | null = null;
 
   try {
+    if (!invocationLive()) {
+      return {
+        consolidated: false,
+        deferred: true,
+        error: "session context is no longer live — consolidation was cancelled before fallback",
+      };
+    }
     const attempt = await acquireConsolidationLock(store, target, toolTarget);
     lock = attempt.lock;
     if (!lock) {
@@ -243,6 +282,14 @@ export async function triggerConsolidation(
       };
     }
 
+    if (!invocationLive()) {
+      return {
+        consolidated: false,
+        deferred: true,
+        error: "session context is no longer live — consolidation was cancelled before subprocess start",
+      };
+    }
+
     let promptEntries = entries;
     if (attempt.contended) {
       // We queued behind another session's consolidation and it has now
@@ -250,7 +297,21 @@ export async function triggerConsolidation(
       // costs a child turn and over-compresses memory for nothing — hand the
       // caller a reload-and-retry instead.
       try {
+        if (!invocationLive()) {
+          return {
+            consolidated: false,
+            deferred: true,
+            error: "session context is no longer live — skipped stale consolidation reload",
+          };
+        }
         await store.loadFromDisk();
+        if (!invocationLive()) {
+          return {
+            consolidated: false,
+            deferred: true,
+            error: "session context ended during consolidation reload",
+          };
+        }
         const refreshed = entriesForTarget(store, target);
         if (refreshed.join(ENTRY_DELIMITER).length < currentContent.length) {
           return { consolidated: true };
@@ -310,13 +371,28 @@ export function registerConsolidateCommand(
   llmConfig: ConsolidationLlmConfig = {},
   dbManager: DatabaseManager | null = null,
   deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
+  captureContextLease?: (
+    ctx?: ProjectContextRef,
+  ) => (SessionProjectLease & Partial<Pick<SessionProjectContext<MemoryStore>, "store" | "projectName">>) | null,
+  isContextLeaseLive: (lease: SessionProjectLease) => boolean = () => true,
 ): void {
   pi.registerCommand("memory-consolidate", {
     description: "Manually trigger memory consolidation to free up space",
     handler: async (_args, ctx) => {
       const results: string[] = [];
-      const activeProjectStore = resolveProjectStore(projectStore);
-      const activeProjectName = resolveProjectName(projectName);
+      const capturedLease = captureContextLease?.(ctx) ?? null;
+      const isInvocationLive = () => captureContextLease === undefined
+        || (capturedLease !== null && isContextLeaseLive(capturedLease));
+      const activeProjectStore = capturedLease && "store" in capturedLease
+        ? capturedLease.store ?? null
+        : resolveProjectStore(projectStore, ctx);
+      const activeProjectName = capturedLease && "projectName" in capturedLease
+        ? capturedLease.projectName?.trim() || null
+        : resolveProjectName(projectName, ctx);
+      if (!isInvocationLive()) {
+        ctx.ui.notify("Memory consolidation cancelled because its session context is no longer live.", "warning");
+        return;
+      }
       const targets: Array<{
         label: string;
         store: MemoryStore;
@@ -348,6 +424,10 @@ export function registerConsolidateCommand(
       }
 
       for (const item of targets) {
+        if (!isInvocationLive()) {
+          results.push(`${item.label}: ❌ session context is no longer live`);
+          break;
+        }
         const entries = entriesForTarget(item.store, item.target);
 
         if (entries.length === 0) {
@@ -376,10 +456,19 @@ export function registerConsolidateCommand(
           dbManager,
           activeProjectName,
           deps,
+          isInvocationLive,
         );
 
         if (result.consolidated) {
+          if (!isInvocationLive()) {
+            results.push(`${item.label}: ✅ consolidated before session closure`);
+            break;
+          }
           await item.store.loadFromDisk();
+          if (!isInvocationLive()) {
+            results.push(`${item.label}: ✅ consolidated before session closure`);
+            break;
+          }
           results.push(`${item.label}: ✅ consolidated`);
         } else {
           results.push(`${item.label}: ❌ ${result.error}`);
@@ -389,6 +478,7 @@ export function registerConsolidateCommand(
       const summary = `\n  🔄 Memory Consolidation\n  ${"─".repeat(30)}\n${results.map((r) => `  ${r}`).join("\n")}`;
 
       try {
+        if (!isInvocationLive()) return;
         ctx.ui.notify(summary, "info");
       } catch {
         // Child consolidation can indirectly trigger a runtime reload/session

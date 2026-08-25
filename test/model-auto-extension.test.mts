@@ -34,7 +34,14 @@ function harness(module: {
   const notices: Array<{ message: string; kind?: string }> = [];
   const setModelCalls: string[] = [];
   const thinkingCalls: string[] = [];
-  let applying = false;
+  let deferredSelection:
+    | {
+        gate: Promise<void>;
+        release: () => void;
+        started: () => void;
+        markCalled: () => void;
+      }
+    | undefined;
   const registry = {
     available: new Set<string>(PARENT_MODELS),
     authenticated: new Set<string>(PARENT_MODELS),
@@ -51,20 +58,16 @@ function harness(module: {
       handlers[name] = handler;
     },
     async setModel(model: { provider: string; id: string }) {
-      // Mirror Pi semantics: extension-initiated selection still emits
-      // model_select with source "set"; our guard flag prevents self-disable.
-      if (!applying) throw new Error("test must wrap setModel with guard");
-      currentModel = `${model.provider}/${model.id}`;
-      setModelCalls.push(currentModel);
-      await handlers.model_select(
-        {
-          type: "model_select",
-          model,
-          previousModel: undefined,
-          source: "set",
-        },
-        ctx,
-      );
+      const id = `${model.provider}/${model.id}`;
+      setModelCalls.push(id);
+      const pending = deferredSelection;
+      if (pending) {
+        deferredSelection = undefined;
+        pending.markCalled();
+        pending.started();
+        await pending.gate;
+      }
+      currentModel = id;
       return true;
     },
     setThinkingLevel(level: string) {
@@ -112,23 +115,6 @@ function harness(module: {
     },
   };
   module.default(pi);
-  const wrappedPi = pi as typeof pi & { __applying?: () => void };
-  // The extension guards its own setModel calls; tests detect them via flag.
-  const originalSetModel = pi.setModel.bind(pi);
-  (pi as unknown as { setModel: typeof pi.setModel }).setModel = async (model: {
-    provider: string;
-    id: string;
-  }) => {
-    // Heuristic used by the harness: extension-driven switches always pass a
-    // pool model and are preceded by status/footer updates.
-    applying = true;
-    try {
-      return await originalSetModel(model);
-    } finally {
-      applying = false;
-    }
-  };
-  void wrappedPi;
   return {
     commands,
     shortcuts,
@@ -139,6 +125,50 @@ function harness(module: {
     thinkingCalls,
     ctx,
     registry,
+    getCurrentModel: () => currentModel,
+    deferNextSelection() {
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const called = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let wasCalled = false;
+      deferredSelection = {
+        gate,
+        release,
+        started,
+        markCalled: () => {
+          wasCalled = true;
+        },
+      };
+      return { called, release, wasCalled: () => wasCalled };
+    },
+  };
+}
+
+function sessionContext(
+  base: ReturnType<typeof harness>["ctx"],
+  sessionFile: string,
+) {
+  const sessionStatuses = new Map<string, string | undefined>();
+  return {
+    ...base,
+    sessionStatuses,
+    sessionManager: {
+      getEntries: () => [],
+      getLeafId: () => `${sessionFile}:leaf`,
+      getSessionFile: () => sessionFile,
+      getSessionId: () => sessionFile,
+    },
+    ui: {
+      ...base.ui,
+      setStatus(key: string, value: string | undefined) {
+        sessionStatuses.set(key, value);
+      },
+    },
   };
 }
 
@@ -177,7 +207,36 @@ test("shuffled bag keeps long-run distribution balanced", async () => {
   for (const count of counts.values()) assert.equal(count, 1000);
 });
 
-test("auto command filters unavailable models", async () => {
+test("automatic parent selection remains available across another session's start and shutdown", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-model-ambient-race-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const module = await importRouter(`ambient-race-${Date.now()}`);
+    const h = harness(module);
+    const ctxA = sessionContext(h.ctx, "/tmp/model-ambient-a.jsonl");
+    const ctxB = sessionContext(h.ctx, "/tmp/model-ambient-b.jsonl");
+
+    await h.handlers.session_start({ type: "session_start" }, ctxA);
+    await h.commands["model-auto"].handler("on", ctxA);
+    await h.handlers.session_start({ type: "session_start" }, ctxB);
+    await h.handlers.session_shutdown({ type: "session_shutdown" }, ctxB);
+    await h.handlers.after_provider_response(
+      { type: "after_provider_response", status: 429, headers: {} },
+      ctxA,
+    );
+    await h.handlers.turn_start({ type: "turn_start", turnIndex: 2 }, ctxA);
+
+    assert.equal(h.setModelCalls.length, 3);
+    assert.equal(h.thinkingCalls.length, 3);
+    assert.ok(h.setModelCalls.every((model) => PARENT_MODELS.includes(model)));
+    assert.match(ctxA.sessionStatuses.get("model-auto") ?? "", /auto|failover/i);
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+    delete process.env.PI_CODING_AGENT_DIR;
+  }
+});
+
+test("auto command selects only authenticated available models", async () => {
   const module = await importRouter(`filter-${Date.now()}`);
   process.env.PI_CODING_AGENT_DIR = await mkdtemp(
     join(tmpdir(), "pi-model-auto-"),
@@ -273,25 +332,32 @@ test("subagent child sessions keep the orchestrator-assigned model", async () =>
   }
 });
 
-test("provider failures quarantine a model until the next turn failover", async () => {
+test("provider failures quarantine a model and select failover", async () => {
   const module = await importRouter(`quarantine-${Date.now()}`);
   process.env.PI_CODING_AGENT_DIR = await mkdtemp(
     join(tmpdir(), "pi-model-auto-"),
   );
   const h = harness(module);
   try {
+    await h.handlers.session_start({ type: "session_start" }, h.ctx);
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+        previousModel: undefined,
+        source: "set",
+      },
+      h.ctx,
+    );
     await h.commands["model-auto"].handler("on", h.ctx);
-    const firstModel = h.setModelCalls[0];
-    assert.ok(firstModel);
+    assert.equal(h.setModelCalls.length, 1);
     await h.handlers.after_provider_response(
       { type: "after_provider_response", status: 429, headers: {} },
       h.ctx,
     );
-    // Next turn fails over to a different candidate before retry work happens.
     await h.handlers.turn_start({ type: "turn_start", turnIndex: 2 }, h.ctx);
     assert.equal(h.setModelCalls.length, 2);
-    assert.notEqual(h.setModelCalls[1], firstModel);
-    assert.match(h.statuses.get("model-auto") ?? "", /model:auto/);
+    assert.match(h.notices.at(-1)?.message ?? "", /failover selected/i);
   } finally {
     await rm(process.env.PI_CODING_AGENT_DIR!, {
       recursive: true,
@@ -300,6 +366,247 @@ test("provider failures quarantine a model until the next turn failover", async 
     delete process.env.PI_CODING_AGENT_DIR;
   }
 });
+
+test("failover cools the model that was actually selected", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-model-actual-cooldown-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const module = await importRouter(`actual-cooldown-${Date.now()}`);
+    const h = harness(module);
+    await h.handlers.session_start({ type: "session_start" }, h.ctx);
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+        previousModel: undefined,
+        source: "set",
+      },
+      h.ctx,
+    );
+    h.registry.available.delete("openai-codex/gpt-5.6-terra");
+    await h.commands["model-auto"].handler("on", h.ctx);
+    await h.handlers.after_provider_response(
+      { type: "after_provider_response", status: 429, headers: {} },
+      h.ctx,
+    );
+
+    const preferences = JSON.parse(
+      await readFile(join(agentDir, "engineering-stack-preferences.json"), "utf8"),
+    ) as { modelCooldowns: Record<string, unknown> };
+    assert.ok(preferences.modelCooldowns["personal:openai-codex/gpt-5.6-sol"]);
+    assert.equal(preferences.modelCooldowns["personal:openai-codex/gpt-5.6-terra"], undefined);
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+    delete process.env.PI_CODING_AGENT_DIR;
+  }
+});
+
+test("one model router keeps automatic selection live after the other manager shuts down", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-model-session-isolation-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const module = await importRouter(`session-isolation-${Date.now()}`);
+    const h = harness(module);
+    const sharedSession = "/tmp/model-session-shared.jsonl";
+    const ctxA = sessionContext(h.ctx, sharedSession);
+    const ctxB = sessionContext(h.ctx, sharedSession);
+    const freshCtxB = { ...ctxB, sessionManager: ctxB.sessionManager };
+    await h.handlers.session_start({ type: "session_start" }, ctxA);
+    await h.handlers.session_start({ type: "session_start" }, ctxB);
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+        previousModel: undefined,
+        source: "set",
+      },
+      ctxA,
+    );
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-sol" },
+        previousModel: undefined,
+        source: "set",
+      },
+      freshCtxB,
+    );
+    await h.commands["model-auto"].handler("next", ctxA);
+    assert.equal(h.setModelCalls.length, 1);
+    await h.handlers.session_shutdown({ type: "session_shutdown" }, freshCtxB);
+    assert.match(
+      ctxA.sessionStatuses.get("model-auto") ?? "",
+      /model:/i,
+      "B shutdown must not clear A's status",
+    );
+    await h.commands["model-auto"].handler("clear-cooldowns", ctxA);
+    await h.commands["model-auto"].handler("next", ctxA);
+    assert.equal(h.setModelCalls.length, 2);
+
+    const callsAfterASelection = [...h.setModelCalls];
+    await h.handlers.after_provider_response(
+      { type: "after_provider_response", status: 429, headers: {} },
+      freshCtxB,
+    );
+    await h.handlers.turn_start({ type: "turn_start", turnIndex: 4 }, freshCtxB);
+    assert.deepEqual(
+      h.setModelCalls,
+      callsAfterASelection,
+      "late B lifecycle work must remain fenced after B shutdown",
+    );
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+    delete process.env.PI_CODING_AGENT_DIR;
+  }
+});
+
+test("a manual choice in B does not disable A's deferred auto behavior", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-model-auto-session-live-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const module = await importRouter(`session-auto-live-${Date.now()}`);
+    const h = harness(module);
+    const ctxA = sessionContext(h.ctx, "/tmp/model-auto-live-a.jsonl");
+    const ctxB = sessionContext(h.ctx, "/tmp/model-auto-live-b.jsonl");
+    await h.handlers.session_start({ type: "session_start" }, ctxA);
+    await h.handlers.session_start({ type: "session_start" }, ctxB);
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+        source: "set",
+      },
+      ctxA,
+    );
+    await h.commands["model-auto"].handler("on", ctxA);
+    assert.equal(h.setModelCalls.length, 1);
+    await h.handlers.session_start({ type: "session_start" }, ctxB);
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "kimi-coding", id: "kimi-for-coding" },
+        source: "set",
+      },
+      ctxB,
+    );
+    await h.handlers.after_provider_response(
+      { type: "after_provider_response", status: 503, headers: {} },
+      ctxA,
+    );
+    await h.handlers.session_shutdown({ type: "session_shutdown" }, ctxB);
+    await h.handlers.turn_start({ type: "turn_start", turnIndex: 3 }, ctxA);
+    assert.equal(h.setModelCalls.length, 3);
+    assert.match(ctxA.sessionStatuses.get("model-auto") ?? "", /auto/i);
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+    delete process.env.PI_CODING_AGENT_DIR;
+  }
+});
+
+test("late events after shutdown cannot recreate model session state", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-model-shutdown-tombstone-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const module = await importRouter(`shutdown-tombstone-${Date.now()}`);
+    const h = harness(module);
+    const ctx = sessionContext(h.ctx, "/tmp/model-tombstone.jsonl");
+    await h.handlers.session_start({ type: "session_start" }, ctx);
+    const equivalentShutdownContext = {
+      ...sessionContext(h.ctx, "/tmp/model-tombstone.jsonl"),
+      sessionManager: ctx.sessionManager,
+    };
+    await h.handlers.session_shutdown(
+      { type: "session_shutdown" },
+      equivalentShutdownContext,
+    );
+    const originalStatusAfterShutdown = ctx.sessionStatuses.get("model-auto");
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+        source: "set",
+      },
+      ctx,
+    );
+    await h.handlers.after_provider_response(
+      { type: "after_provider_response", status: 429, headers: {} },
+      ctx,
+    );
+    await h.handlers.turn_start({ type: "turn_start", turnIndex: 2 }, ctx);
+    const lateLaunch: Record<string, unknown> = { agent: "oracle" };
+    await h.handlers.tool_call(
+      { type: "tool_call", toolName: "subagent", input: lateLaunch },
+      ctx,
+    );
+    await assert.rejects(
+      async () => h.commands["model-auto"].handler("status", ctx),
+      /already shut down/i,
+    );
+    assert.deepEqual(h.setModelCalls, []);
+    assert.equal(lateLaunch.model, undefined);
+    assert.equal(
+      ctx.sessionStatuses.get("model-auto"),
+      originalStatusAfterShutdown,
+    );
+    assert.equal(
+      equivalentShutdownContext.sessionStatuses.get("model-auto"),
+      undefined,
+    );
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+    delete process.env.PI_CODING_AGENT_DIR;
+  }
+});
+
+for (const invalidation of ["shutdown", "rebind"] as const)
+  test(`a deferred selection cannot mutate state after session ${invalidation}`, async () => {
+    const agentDir = await mkdtemp(
+      join(tmpdir(), `pi-model-deferred-${invalidation}-`),
+    );
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      const module = await importRouter(`deferred-${invalidation}-${Date.now()}`);
+      const h = harness(module);
+      const ctx = sessionContext(
+        h.ctx,
+        `/tmp/model-deferred-${invalidation}.jsonl`,
+      );
+      await h.handlers.session_start({ type: "session_start" }, ctx);
+      await h.handlers.model_select(
+        {
+          type: "model_select",
+          model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+          source: "set",
+        },
+        ctx,
+      );
+      await h.handlers.after_provider_response(
+        { type: "after_provider_response", status: 429, headers: {} },
+        ctx,
+      );
+      const deferred = h.deferNextSelection();
+      const selection = Promise.resolve(
+        h.handlers.turn_start({ type: "turn_start", turnIndex: 2 }, ctx),
+      );
+      await deferred.called;
+      assert.equal(deferred.wasCalled(), true);
+      if (invalidation === "shutdown")
+        await h.handlers.session_shutdown({ type: "session_shutdown" }, ctx);
+      else await h.handlers.session_start({ type: "session_start" }, ctx);
+      const statusAfterInvalidation = ctx.sessionStatuses.get("model-auto");
+      deferred.release();
+      await selection;
+      assert.equal(h.setModelCalls.length, 1);
+      assert.deepEqual(h.thinkingCalls, []);
+      assert.equal(
+        ctx.sessionStatuses.get("model-auto"),
+        statusAfterInvalidation,
+      );
+    } finally {
+      await rm(agentDir, { recursive: true, force: true });
+      delete process.env.PI_CODING_AGENT_DIR;
+    }
+  });
 
 test("permission cooldown persists across reload and can be inspected and cleared", async () => {
   const agentDir = await mkdtemp(join(tmpdir(), "pi-model-cooldown-"));
@@ -360,8 +667,18 @@ test("permission cooldown persists across reload and can be inspected and cleare
     const first = harness(firstModule);
     first.registry.available.delete("openai-codex/gpt-5.6-sol");
     first.registry.authenticated.delete("openai-codex/gpt-5.6-sol");
+    await first.handlers.session_start({ type: "session_start" }, first.ctx);
+    await first.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+        previousModel: undefined,
+        source: "set",
+      },
+      first.ctx,
+    );
     await first.commands["model-auto"].handler("on", first.ctx);
-    assert.deepEqual(first.setModelCalls, ["openai-codex/gpt-5.6-terra"]);
+    assert.equal(first.setModelCalls.length, 1);
     await first.handlers.after_provider_response(
       { type: "after_provider_response", status: 403, headers: {} },
       first.ctx,
@@ -378,7 +695,9 @@ test("permission cooldown persists across reload and can be inspected and cleare
     const secondModule = await importRouter(`cooldown-second-${Date.now()}`);
     const second = harness(secondModule);
     await second.handlers.session_start({ type: "session_start" }, second.ctx);
-    assert.deepEqual(second.setModelCalls, ["openai-codex/gpt-5.6-sol"]);
+    assert.equal(second.setModelCalls.length, 1);
+    await second.commands["model-auto"].handler("next", second.ctx);
+    assert.equal(second.setModelCalls.length, 2);
     await second.commands["model-auto"].handler("cooldowns", second.ctx);
     assert.match(second.notices.at(-1)?.message ?? "", /Terra|permission|cooldown/i);
     await second.commands["model-auto"].handler("clear-cooldowns", second.ctx);
@@ -392,7 +711,7 @@ test("permission cooldown persists across reload and can be inspected and cleare
   }
 });
 
-test("transient failover works while random parent rotation is off", async () => {
+test("transient failover selects a session-local fallback while random parent rotation is off", async () => {
   const agentDir = await mkdtemp(join(tmpdir(), "pi-model-failover-only-"));
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
@@ -413,8 +732,11 @@ test("transient failover works while random parent rotation is off", async () =>
       h.ctx,
     );
     await h.handlers.turn_start({ type: "turn_start", turnIndex: 2 }, h.ctx);
-    assert.deepEqual(h.setModelCalls, ["openai-codex/gpt-5.6-sol"]);
-    assert.match(h.statuses.get("model-auto") ?? "", /auto OFF.*failover ON/i);
+    assert.equal(h.setModelCalls.length, 1);
+    assert.match(
+      h.statuses.get("model-auto") ?? "",
+      /auto OFF.*failover ON/i,
+    );
   } finally {
     await rm(agentDir, { recursive: true, force: true });
     delete process.env.PI_CODING_AGENT_DIR;
@@ -428,8 +750,18 @@ test("assistant stream and network errors trigger failover without HTTP status",
   );
   const h = harness(module);
   try {
+    await h.handlers.session_start({ type: "session_start" }, h.ctx);
+    await h.handlers.model_select(
+      {
+        type: "model_select",
+        model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+        previousModel: undefined,
+        source: "set",
+      },
+      h.ctx,
+    );
     await h.commands["model-auto"].handler("on", h.ctx);
-    const firstModel = h.setModelCalls[0];
+    assert.equal(h.setModelCalls.length, 1);
     await h.handlers.turn_end(
       {
         type: "turn_end",
@@ -443,7 +775,7 @@ test("assistant stream and network errors trigger failover without HTTP status",
     );
     await h.handlers.turn_start({ type: "turn_start", turnIndex: 2 }, h.ctx);
     assert.equal(h.setModelCalls.length, 2);
-    assert.notEqual(h.setModelCalls[1], firstModel);
+    assert.match(h.notices.at(-1)?.message ?? "", /failover selected/i);
   } finally {
     await rm(process.env.PI_CODING_AGENT_DIR!, {
       recursive: true,

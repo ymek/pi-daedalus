@@ -59,10 +59,21 @@ test("owned writer resumes before relaunch and must transfer its lease", () => {
     authority: "writer",
     leaseId: "lease-1",
   });
+  assert.throws(
+    () =>
+      reduceLaneEvent(started, {
+        eventKey: "stale-attention",
+        taskId: "task-1",
+        type: "attention",
+        nativeRunId: "older-run",
+      }),
+    /must match the lane's current native run ID/i,
+  );
   const attention = reduceLaneEvent(started, {
     eventKey: "attention",
     taskId: "task-1",
     type: "attention",
+    nativeRunId: "run-1",
   });
   const resume = reduceLaneEvent(attention, {
     eventKey: "resume",
@@ -97,6 +108,7 @@ test("owned writer resumes before relaunch and must transfer its lease", () => {
     eventKey: "resume-failed",
     taskId: "task-1",
     type: "failed",
+    nativeRunId: "run-1",
     failureClass: "provider",
   });
   assert.throws(
@@ -139,6 +151,7 @@ test("failed acceptance requires a fresh prompt and high thinking", () => {
     eventKey: "failed",
     taskId: "task-1",
     type: "failed",
+    nativeRunId: "run-1",
     failureClass: "acceptance",
   });
   assert.throws(
@@ -173,6 +186,16 @@ test("failed acceptance requires a fresh prompt and high thinking", () => {
   });
   assert.equal(retry.lanes[0]?.state, "retry-planned");
   assert.equal(retry.lanes[0]?.thinking, "high");
+  assert.throws(
+    () =>
+      reduceLaneEvent(retry, {
+        eventKey: "accept-before-restart",
+        taskId: "task-1",
+        type: "accepted",
+        nativeRunId: "run-1",
+      }),
+    /Only nonfailed running, attention, or successful terminal lanes/i,
+  );
 });
 
 test("lane acceptance is bound to the dispatched prompt and source revision", () => {
@@ -193,9 +216,20 @@ test("lane acceptance is bound to the dispatched prompt and source revision", ()
   assert.throws(
     () =>
       reduceLaneEvent(started, {
+        eventKey: "wrong-run-acceptance",
+        taskId: "task-1",
+        type: "accepted",
+        nativeRunId: "older-run",
+      }),
+    /Accepted native run ID must match/i,
+  );
+  assert.throws(
+    () =>
+      reduceLaneEvent(started, {
         eventKey: "spoofed-acceptance",
         taskId: "task-1",
         type: "accepted",
+        nativeRunId: "run-1",
         acceptedRevision: 3,
         handoffArtifact: "handoff.json",
         promptArtifact: ".pi/goal/sessions/current/artifacts/other.md",
@@ -207,6 +241,7 @@ test("lane acceptance is bound to the dispatched prompt and source revision", ()
     eventKey: "accepted",
     taskId: "task-1",
     type: "accepted",
+    nativeRunId: "run-1",
     acceptedRevision: 3,
     handoffArtifact: "handoff.json",
     promptArtifact: ".pi/goal/sessions/current/artifacts/prompt.md",
@@ -214,6 +249,16 @@ test("lane acceptance is bound to the dispatched prompt and source revision", ()
   });
   assert.equal(accepted.lanes[0]?.state, "accepted");
   assert.equal(accepted.lanes[0]?.acceptedRevision, 3);
+  assert.equal(
+    reduceLaneEvent(accepted, {
+      eventKey: "delayed-failure",
+      taskId: "task-1",
+      type: "failed",
+      nativeRunId: "run-1",
+      failureClass: "late-provider-event",
+    }),
+    accepted,
+  );
 });
 
 test("provider failure changes only the affected lane while its sibling runs", () => {
@@ -248,6 +293,7 @@ test("provider failure changes only the affected lane while its sibling runs", (
     eventKey: "failed-1",
     taskId: "task-1",
     type: "failed",
+    nativeRunId: "run-1",
     failureClass: "quota",
   });
   assert.equal(state.lanes.find((lane) => lane.taskId === "task-1")?.state, "failed");
@@ -269,6 +315,7 @@ test("retry exhaustion becomes terminal and never restarts siblings", () => {
     eventKey: "failed",
     taskId: "task-1",
     type: "failed",
+    nativeRunId: "run-1",
     failureClass: "provider",
   });
   state = reduceLaneEvent(state, {
@@ -280,4 +327,36 @@ test("retry exhaustion becomes terminal and never restarts siblings", () => {
   assert.equal(state.lanes[0]?.state, "terminal");
   assert.equal(state.lanes[0]?.failureClass, "retry-cap-exhausted");
   assert.equal(state.lanes.length, 1);
+  assert.throws(
+    () =>
+      reduceLaneEvent(state, {
+        eventKey: "restart-terminal-failure",
+        taskId: "task-1",
+        type: "started",
+        nativeRunId: "run-2",
+        agent: "reviewer",
+        authority: "read-only",
+      }),
+    /existing terminal lane requires an approved relaunch/i,
+  );
+  assert.throws(
+    () =>
+      reduceLaneEvent(state, {
+        eventKey: "retry-terminal-failure",
+        taskId: "task-1",
+        type: "retry-planned",
+        recovery: "relaunch",
+      }),
+    /terminal lane cannot enter retry-planned/i,
+  );
+  assert.throws(
+    () =>
+      reduceLaneEvent(state, {
+        eventKey: "forged-acceptance",
+        taskId: "task-1",
+        type: "accepted",
+        nativeRunId: "run-1",
+      }),
+    /Only nonfailed running, attention, or successful terminal lanes/i,
+  );
 });

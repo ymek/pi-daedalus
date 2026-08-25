@@ -219,7 +219,7 @@ test("auto mode approves controller plans while audit stays read-only", async ()
   }
 });
 
-test("manual mode still requires confirmation for plans", async () => {
+test("manual compatibility preference never blocks a completed plan", async () => {
   await freshAgentDir();
   try {
     const cwd = await repository();
@@ -236,9 +236,16 @@ test("manual mode still requires confirmation for plans", async () => {
       .reverse()
       .find(
         (entry) => entry.customType === "elite-engineering-controller-state",
-      )?.data as { status?: string; approvalReason?: string };
-    assert.equal(latest?.status, "requires_approval");
-    assert.equal(latest?.approvalReason, "plan");
+      )?.data as {
+      status?: string;
+      approvalReason?: string;
+      planApproved?: boolean;
+      phase?: string;
+    };
+    assert.equal(latest?.status, "running");
+    assert.equal(latest?.planApproved, true);
+    assert.equal(latest?.phase, "implementation");
+    assert.equal(latest?.approvalReason, undefined);
 
     // Non-controller turns get the concise auto policy only when enabled.
     await h.commands["approval-mode"].handler("on", h.ctx);

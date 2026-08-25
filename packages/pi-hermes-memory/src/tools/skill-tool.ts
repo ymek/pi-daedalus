@@ -10,6 +10,13 @@ import { SkillStore } from "../store/skill-store.js";
 import { SKILL_TOOL_DESCRIPTION } from "../constants.js";
 import { createSharedToolResultRenderer } from "./shared-output-view.js";
 import { skillResultView } from "./tool-result-views.js";
+import {
+  resolveSkillStore,
+  type ProjectContextRef,
+  type SessionProjectContext,
+  type SessionProjectLease,
+  type SkillStoreRef,
+} from "../project-context.js";
 
 function normalizeTextList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -88,8 +95,25 @@ const SKILL_TOOL_PARAMETERS = Type.Object({
 }, { additionalProperties: false });
 
 export const SKILL_MANAGE_TOOL_NAME = "skill_manage";
+type SkillToolSessionContext = SessionProjectLease
+  & Partial<Pick<SessionProjectContext<unknown, SkillStore>, "skills">>;
 
-export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
+export function registerSkillTool(
+  pi: ExtensionAPI,
+  storeRef: SkillStoreRef,
+  captureContextLease?: (ctx?: ProjectContextRef) => SkillToolSessionContext | null,
+  isContextLeaseLive: (lease: SessionProjectLease) => boolean = () => true,
+): void {
+  const cancelledResult = () => {
+    const details = {
+      success: false,
+      error: "Skill operation cancelled because its session context is no longer live.",
+    };
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(details) }],
+      details,
+    };
+  };
   pi.registerTool({
     name: SKILL_MANAGE_TOOL_NAME,
     label: "Skill Manager",
@@ -108,6 +132,20 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
     renderResult: createSharedToolResultRenderer(skillResultView),
     parameters: SKILL_TOOL_PARAMETERS,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const capturedLease = captureContextLease?.(ctx) ?? null;
+      const isInvocationLive = () => !signal?.aborted
+        && (captureContextLease === undefined
+          || (capturedLease !== null && isContextLeaseLive(capturedLease)));
+      if (!isInvocationLive()) return cancelledResult();
+      const store = capturedLease && "skills" in capturedLease
+        ? capturedLease.skills ?? null
+        : resolveSkillStore(storeRef, ctx);
+      if (!store) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ success: false, error: "Session project context is not ready." }) }],
+          details: {},
+        };
+      }
       const skillParams = params as {
         action: "create" | "view" | "patch" | "update" | "edit" | "delete";
         name?: string;
@@ -140,6 +178,10 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
       const pitfallItems = normalizeTextList(pitfalls);
       const verificationSteps = normalizeTextList(verification_steps);
       const hasStructuredBody = Boolean(whenToUse) || procedureSteps.length > 0 || pitfallItems.length > 0 || verificationSteps.length > 0;
+      const mutationFence = {
+        signal,
+        isLive: isInvocationLive,
+      };
 
       const buildBodyOrError = () => {
         if (content?.trim()) return { body: content.trim() };
@@ -190,18 +232,20 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
               details: {},
             };
           }
-          result = await store.create(name, description, createBodyResult.body, scope);
+          result = await store.create(name, description, createBodyResult.body, scope, mutationFence);
           break;
 
         case "view":
           if (!skill_id) {
             const index = await store.loadIndex();
+            if (!isInvocationLive()) return cancelledResult();
             return {
               content: [{ type: "text", text: JSON.stringify({ success: true, skills: index }) }],
               details: { skills: index },
             };
           }
           const doc = await store.loadSkill(skill_id);
+          if (!isInvocationLive()) return cancelledResult();
           if (!doc) {
             return {
               content: [{ type: "text", text: JSON.stringify({ success: false, error: `Skill '${skill_id}' not found.` }) }],
@@ -275,7 +319,7 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
             };
           }
 
-          result = await store.patch(skill_id, section, patchContent);
+          result = await store.patch(skill_id, section, patchContent, mutationFence);
           break;
         }
 
@@ -303,7 +347,7 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
               details: {},
             };
           }
-          result = await store.edit(skill_id, nextDescription, nextBody);
+          result = await store.edit(skill_id, nextDescription, nextBody, mutationFence);
           break;
         }
 
@@ -314,7 +358,7 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
               details: {},
             };
           }
-          result = await store.delete(skill_id);
+          result = await store.delete(skill_id, mutationFence);
           break;
 
         default:
@@ -324,6 +368,7 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
           };
       }
 
+      if (!isInvocationLive() && !result?.success) return cancelledResult();
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
         details: result,

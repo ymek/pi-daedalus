@@ -30,7 +30,18 @@ test("brand-facing package identity is neutral while hosted and internal identit
     packageJson.repository.url,
     "https://github.com/TradeWithCash2025/Pi-Agent-setup.git",
   );
-  assert.ok(packageJson.pi.extensions.includes("./extensions/developer-board/index.ts"));
+  assert.ok(
+    packageJson.pi.extensions.includes("./extensions/developer-board/index.ts"),
+  );
+  assert.ok(
+    packageJson.pi.extensions.includes("./extensions/setup-reconciler/index.ts"),
+  );
+  assert.equal(packageJson.pi.extensions.length, 12);
+  assert.equal(
+    packageJson.pi.extensions.at(-1),
+    "./extensions/conductor/index.ts",
+    "Conductor must reconcile the final initial active-tool surface after every package extension loads",
+  );
   assert.equal(catalog.package, "pi-developer-packages");
   assert.equal(inventory.package, "pi-developer-packages@4.4.0");
   assert.equal(release.version, "4.4.0");

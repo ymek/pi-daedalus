@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -314,6 +314,85 @@ test("dispatch crash boundaries recover conservatively without claiming delivery
       /after receipt crash/,
     );
     assert.equal((await readTaskLedger(cwd, SESSION)).items.find((item) => item.id === receiptCrash.id)?.status, "attempted");
+  });
+});
+
+test("a retirement discovered after dispatch intent safely restores only that queued item", async () => {
+  await workspace(async (cwd) => {
+    const queued = await enqueueTaskItem(cwd, SESSION, {
+      requestId: "retired-before-send",
+      mode: "follow-up",
+      payload: { summary: "Do not send after retirement" },
+    });
+    let live = true;
+    let sends = 0;
+    const result = await dispatchTaskItem(
+      cwd,
+      SESSION,
+      queued.id,
+      async () => {
+        live = false;
+        if (!live) return "deferred";
+        sends += 1;
+      },
+      { mutationAllowed: () => live },
+    );
+    assert.equal(sends, 0);
+    assert.equal(result.status, "queued");
+    assert.equal(result.attempts, 0);
+    assert.equal(result.lastAttemptAt, undefined);
+    assert.doesNotMatch(result.lastReason ?? "", /uncertain/i);
+  });
+});
+
+test("retired ledger publication removes its staged temporary file", async () => {
+  await workspace(async (cwd) => {
+    let checks = 0;
+    await assert.rejects(
+      enqueueTaskItem(
+        cwd,
+        SESSION,
+        {
+          requestId: "retired-ledger-stage",
+          mode: "task",
+          payload: { summary: "Do not publish staged ledger" },
+        },
+        { mutationAllowed: () => ++checks < 3 },
+      ),
+      /fenced by a retired live session/,
+    );
+    const directory = dirname(taskLedgerPath(cwd, SESSION));
+    assert.ok(
+      (await readdir(directory)).every((entry) => !entry.endsWith(".tmp")),
+      "a failed ledger publication must not strand a staged temp file",
+    );
+  });
+});
+
+test("a concurrent reconciliation cannot be overwritten by a late dispatch receipt", async () => {
+  await workspace(async (cwd) => {
+    const queued = await enqueueTaskItem(cwd, SESSION, {
+      requestId: "reconcile-during-dispatch",
+      mode: "prompt",
+      payload: { summary: "Preserve reconciled state" },
+    });
+    await assert.rejects(
+      dispatchTaskItem(cwd, SESSION, queued.id, async () => {
+        await reconcileTaskItem(
+          cwd,
+          SESSION,
+          queued.id,
+          "handled",
+          "Operator resolved the item while dispatch was pending",
+        );
+      }),
+      /intent changed/i,
+    );
+    const current = (await readTaskLedger(cwd, SESSION)).items.find(
+      (item) => item.id === queued.id,
+    );
+    assert.equal(current?.status, "handled");
+    assert.doesNotMatch(current?.lastReason ?? "", /delivery-uncertain/i);
   });
 });
 

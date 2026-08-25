@@ -12,8 +12,8 @@ export function registerInsightsCommand(pi: ExtensionAPI, store: MemoryStore, pr
     handler: async (_args, ctx) => {
       const memoryEntries = store.getMemoryEntries();
       const userEntries = store.getUserEntries();
-      const activeProjectStore = resolveProjectStore(projectStore);
-      const activeProjectName = resolveProjectName(projectName);
+      const activeProjectStore = resolveProjectStore(projectStore, ctx);
+      const activeProjectName = resolveProjectName(projectName, ctx);
       const projectEntries = activeProjectStore ? activeProjectStore.getMemoryEntries() : null;
 
       const lines: string[] = [];

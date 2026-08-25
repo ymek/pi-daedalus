@@ -5,11 +5,11 @@ import {
   existsSync,
   lstatSync,
   openSync,
+  readFileSync,
   readdirSync,
   readlinkSync,
   readSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type {
@@ -35,6 +35,7 @@ import {
 } from "../shared/task-manager.ts";
 import {
   activeGoalForSession,
+  authenticatesLiveSessionCapability,
   completedNativeRunRecorded,
   CONDUCTOR_NATIVE_RECEIPT_EVENT,
   extractGoalSection,
@@ -44,24 +45,31 @@ import {
   goalRootPath,
   goalStatePath,
   goalWorkspaceBinding,
+  activateLiveSessionCapability,
+  liveSessionCapability,
+  liveSessionFence,
+  liveSessionIdentity,
+  retireLiveSessionCapability,
   sessionIdentity,
   settledLeaf,
 } from "../shared/continuation.ts";
 import {
   acceptGoalDirective,
   achieveGoalAtomically,
-  assertRepositoryGoalOwner,
   appendGoalDirective,
   appendGoalTasks,
   artifactDigest,
+  materializeGoalArtifact,
   completeGoalContract,
   contentAddressedArtifact,
   createOrReadGoal,
+  goalChecklistPath,
   readGoalChecklist,
   readGoalInbox,
   readGoalSnapshot,
   updateGoalChecklist,
   updateGoalFields,
+  withGoalMutationFence,
   type GoalPhase,
 } from "./state.ts";
 
@@ -97,6 +105,7 @@ const GoalEvidenceSchema = Type.Object(
     command: Type.Optional(Type.String()),
     exitCode: Type.Optional(Type.Integer()),
     artifact: Type.Optional(Type.String()),
+    content: Type.Optional(Type.String({ minLength: 1 })),
     digest: Type.Optional(Type.String({ pattern: "^[0-9a-f]{64}$" })),
     reviewer: Type.Optional(Type.String()),
     runId: Type.Optional(Type.String()),
@@ -159,7 +168,7 @@ const GoalGateInputSchema = Type.Object(
     action: GoalActionSchema,
     summary: Type.String({ minLength: 1 }),
     contract: Type.Optional(GoalContractSchema),
-    expectedRevision: Type.Integer({ minimum: 1 }),
+    expectedRevision: Type.Optional(Type.Integer({ minimum: 1 })),
     sourceRevision: Type.Optional(Type.Integer({ minimum: 0 })),
     unresolvedCritical: Type.Optional(Type.Integer({ minimum: 0 })),
     taskIds: Type.Optional(Type.Array(Type.String(), { uniqueItems: true })),
@@ -226,17 +235,11 @@ const SAFE_SHELL_COMMANDS = new Set([
   "wc",
   "stat",
   "file",
+  "sha256sum",
+  "shasum",
   "which",
   "type",
 ]);
-const SAFE_BUILD_SCRIPTS = new Set([
-  "test",
-  "lint",
-  "check",
-  "build",
-  "typecheck",
-]);
-
 // Bash receives a shell string, not an argv vector. Treat every shell grammar
 // feature as unsafe so a permitted inspection/build prefix cannot smuggle a
 // second command, expansion, redirect, or inline interpreter payload.
@@ -251,14 +254,262 @@ function singleArgv(command: string): string[] | undefined {
   return argv;
 }
 
-function safeBuildCommand(command: string): boolean {
+const LOCAL_RUNNERS = new Set([
+  "ava",
+  "biome",
+  "eslint",
+  "jest",
+  "mocha",
+  "prettier",
+  "stylelint",
+  "tap",
+  "tsc",
+  "vitest",
+]);
+const GENERIC_RUNNER_WRAPPERS = new Set(["c8", "istanbul", "nyc"]);
+const EXPECTED_LOCAL_RUNNER_PACKAGES: Readonly<Record<string, readonly string[]>> = {
+  ava: ["ava"],
+  biome: ["@biomejs/biome"],
+  c8: ["c8"],
+  eslint: ["eslint"],
+  istanbul: ["istanbul"],
+  jest: ["jest", "jest-cli"],
+  mocha: ["mocha"],
+  nyc: ["nyc"],
+  prettier: ["prettier"],
+  stylelint: ["stylelint"],
+  tap: ["tap"],
+  tsc: ["typescript"],
+  vitest: ["vitest"],
+};
+const VALIDATION_SCRIPT_PATH =
+  /(?:^|[._/-])(?:audit|build|check|evals?|lint|test|typecheck|validate|validation|verify)(?:[._/-]|$)/i;
+const MAX_SCRIPT_DEPTH = 12;
+
+function packageScripts(cwd: string): Record<string, string> | undefined {
+  try {
+    const manifestPath = join(cwd, "package.json");
+    const metadata = lstatSync(manifestPath);
+    if (!metadata.isFile() || metadata.isSymbolicLink()) return;
+    const manifest = JSON.parse(
+      readFileSync(manifestPath, "utf8"),
+    ) as unknown;
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest))
+      return;
+    const raw = (manifest as { scripts?: unknown }).scripts;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const scripts: Record<string, string> = {};
+    for (const [name, body] of Object.entries(raw)) {
+      if (typeof body !== "string") return;
+      scripts[name] = body;
+    }
+    return scripts;
+  } catch {
+    // Package commands must never search a parent manifest or assume defaults.
+    return;
+  }
+}
+
+function scriptArgv(command: string): string[] | undefined {
+  if (!command || /[\r\n<>`$()\\]/.test(command)) return;
+  const quoted = command.match(/"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]+/g);
+  if (!quoted?.length) return;
+  return quoted.map((token) => {
+    if (
+      (token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'"))
+    )
+      return token.slice(1, -1);
+    return token;
+  });
+}
+
+function localNodeValidation(argv: readonly string[], cwd: string): boolean {
+  if (
+    argv.some((arg) =>
+      ["-e", "--eval", "-r", "--require", "--import"].some(
+        (flag) => arg === flag || arg.startsWith(`${flag}=`),
+      ),
+    )
+  )
+    return false;
+  if (argv[1] === "--test") return true;
+  const script = argv[1];
+  if (!script || script.startsWith("-")) return false;
+  const absolute = resolve(cwd, script);
+  const root = `${resolve(cwd)}${sep}`;
+  if (absolute !== resolve(cwd) && !absolute.startsWith(root)) return false;
+  return (
+    VALIDATION_SCRIPT_PATH.test(script) || argv.slice(2).includes("--check")
+  );
+}
+
+function authenticatedRunnerCommand(
+  command: string,
+  executable: string,
+  cwd: string,
+): boolean {
+  // A bare executable inside a declared package-manager script is resolved by
+  // the package manager's local-bin context. Paths must authenticate the exact
+  // node_modules/.bin entry and its expected dependency target instead of
+  // borrowing a trusted basename from an arbitrary workspace executable.
+  const packages = EXPECTED_LOCAL_RUNNER_PACKAGES[executable];
+  if (!packages) return false;
+  try {
+    const candidate =
+      command === executable
+        ? resolve(cwd, "node_modules", ".bin", executable)
+        : resolve(cwd, command);
+    const binRoot = `${resolve(cwd, "node_modules", ".bin")}${sep}`;
+    if (!candidate.startsWith(binRoot)) return false;
+    const target = realpathSync(candidate);
+    const targetMetadata = lstatSync(target);
+    if (!targetMetadata.isFile() || (targetMetadata.mode & 0o111) === 0)
+      return false;
+    return packages.some((packageName) => {
+      const packageRoot = resolve(cwd, "node_modules", packageName);
+      return target === packageRoot || target.startsWith(`${packageRoot}${sep}`);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function classifyLocalCommand(
+  argv: readonly string[],
+  cwd: string,
+  scripts: Record<string, string>,
+  stack: ReadonlySet<string>,
+  depth: number,
+): boolean {
+  let offset = 0;
+  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[offset] ?? "")) {
+    const assignment = argv[offset]!;
+    const separator = assignment.indexOf("=");
+    const name = assignment.slice(0, separator);
+    const value = assignment.slice(separator + 1);
+    if (
+      !["CI", "NODE_ENV"].includes(name) ||
+      !/^[A-Za-z0-9_.-]+$/.test(value)
+    )
+      return false;
+    offset += 1;
+  }
+  const command = argv[offset];
+  const args = argv.slice(offset + 1);
+  if (!command) return false;
+  const executable = command.replace(/^\.\//, "").split("/").at(-1) ?? "";
+  if (GENERIC_RUNNER_WRAPPERS.has(executable)) {
+    if (!authenticatedRunnerCommand(command, executable, cwd)) return false;
+    let commandIndex = 0;
+    while (args[commandIndex] === "--") commandIndex += 1;
+    // Wrapper flags can load hooks/configuration before the child command.
+    // Unknown options are not safe to ignore or guess about.
+    if (args[commandIndex]?.startsWith("-")) return false;
+    if (commandIndex >= args.length) return false;
+    return classifyLocalCommand(
+      args.slice(commandIndex),
+      cwd,
+      scripts,
+      stack,
+      depth + 1,
+    );
+  }
+  if (LOCAL_RUNNERS.has(executable)) {
+    if (!authenticatedRunnerCommand(command, executable, cwd)) return false;
+    return executable !== "prettier" || args.includes("--check");
+  }
+  if (["mypy", "pytest", "ruff"].includes(executable))
+    return command === executable;
+  if (executable === "node") return localNodeValidation([command, ...args], cwd);
+  if (executable === "python" || executable === "python3")
+    return args[0] === "-m" && ["mypy", "pytest", "ruff"].includes(args[1] ?? "");
+  if (executable === "cargo")
+    return ["build", "check", "clippy", "test"].includes(args[0] ?? "");
+  if (executable === "go")
+    return ["build", "test", "vet"].includes(args[0] ?? "");
+  if (executable === "swift") return ["build", "test"].includes(args[0] ?? "");
+  if (executable === "dotnet") return ["build", "test"].includes(args[0] ?? "");
+  if (!["npm", "pnpm", "yarn", "bun"].includes(executable)) return false;
+  let scriptName: string | undefined;
+  if (args[0] === "run") scriptName = args[1];
+  else if (args[0] === "test") scriptName = "test";
+  else if (["pnpm", "yarn", "bun"].includes(executable)) scriptName = args[0];
+  if (!scriptName || !/^[A-Za-z0-9:._-]+$/.test(scriptName)) return false;
+  return declaredPackageScript(cwd, scriptName, scripts, stack, depth + 1);
+}
+
+function classifyScriptBody(
+  cwd: string,
+  body: string,
+  scripts: Record<string, string>,
+  stack: ReadonlySet<string>,
+  depth: number,
+): boolean {
+  if (depth > MAX_SCRIPT_DEPTH || /(^|[^|])\|([^|]|$)|(^|[^&])&([^&]|$)/.test(body))
+    return false;
+  const commands = body.split(/\s*(?:&&|\|\||;)\s*/).filter(Boolean);
+  return commands.length > 0 && commands.every((command) => {
+    const argv = scriptArgv(command);
+    return Boolean(
+      argv && classifyLocalCommand(argv, cwd, scripts, stack, depth),
+    );
+  });
+}
+
+function declaredPackageScript(
+  cwd: string,
+  name: string,
+  scripts = packageScripts(cwd),
+  stack: ReadonlySet<string> = new Set(),
+  depth = 0,
+): boolean {
+  if (!scripts || depth > MAX_SCRIPT_DEPTH || stack.has(name)) return false;
+  const body = scripts[name];
+  if (typeof body !== "string" || !body.trim()) return false;
+  const nextStack = new Set(stack).add(name);
+  for (const lifecycleName of [`pre${name}`, name, `post${name}`]) {
+    const lifecycleBody = scripts[lifecycleName];
+    if (
+      lifecycleBody !== undefined &&
+      !classifyScriptBody(cwd, lifecycleBody, scripts, nextStack, depth + 1)
+    )
+      return false;
+  }
+  return true;
+}
+
+function safeBuildCommand(command: string, cwd: string): boolean {
   const argv = singleArgv(command);
   if (!argv) return false;
-  if (argv[0] === "node") return argv[1] === "--test" && argv.length >= 2;
-  if (!["npm", "pnpm", "yarn", "bun"].includes(argv[0])) return false;
-  if (argv[1] === "test") return true;
+  if (argv[0] === "node") return localNodeValidation(argv, cwd);
+  if (["npm", "pnpm", "yarn", "bun"].includes(argv[0])) {
+    if (argv[1] === "test") {
+      return declaredPackageScript(cwd, "test");
+    }
+    if (argv[1] === "run" && argv[2])
+      return declaredPackageScript(cwd, argv[2]);
+    if (["pnpm", "yarn", "bun"].includes(argv[0]) && argv[1])
+      return declaredPackageScript(cwd, argv[1]);
+    return false;
+  }
+  if (argv[0] === "cargo")
+    return ["build", "check", "clippy", "test"].includes(argv[1] ?? "");
+  if (argv[0] === "go") return ["build", "test", "vet"].includes(argv[1] ?? "");
+  if (argv[0] === "swift") return ["build", "test"].includes(argv[1] ?? "");
+  if (argv[0] === "dotnet") return ["build", "test"].includes(argv[1] ?? "");
   return (
-    argv[1] === "run" && Boolean(argv[2]) && SAFE_BUILD_SCRIPTS.has(argv[2])
+    ["pytest", "ruff", "mypy"].includes(argv[0]) ||
+    (argv[0] === "python" && argv[1] === "-m" &&
+      ["pytest", "ruff", "mypy"].includes(argv[2] ?? ""))
+  );
+}
+
+function extensionRuntimePath(relativePath: string): boolean {
+  const normalized = relativePath.replaceAll("\\", "/").replace(/^\.\//, "");
+  return [".pi/goal/", ".pi/developer/", ".pi/subagents/", ".pi/runs/"].some(
+    (prefix) =>
+      normalized === prefix.slice(0, -1) || normalized.startsWith(prefix),
   );
 }
 
@@ -286,6 +537,10 @@ function parsePositiveInteger(
 
 function sessionId(ctx: ExtensionContext): string {
   return sessionIdentity(ctx);
+}
+
+function liveSessionId(ctx: ExtensionContext): string {
+  return liveSessionIdentity(ctx);
 }
 
 function contextAtWorkspace<T extends { cwd: string }>(ctx: T, cwd: string): T {
@@ -319,71 +574,146 @@ function directiveDigest(directive: string): string {
   return createHash("sha256").update(directive.trim()).digest("hex");
 }
 
-function sourceFingerprint(cwd: string): string {
+const GIT_FINGERPRINT_MAX_BUFFER = 64 * 1024 * 1024;
+
+type GitWorkspaceDetection =
+  | { kind: "git"; root: string }
+  | { kind: "non-git" }
+  | { kind: "unavailable" };
+
+function gitFailureText(error: unknown): string {
+  if (!error || typeof error !== "object") return String(error);
+  const candidate = error as { message?: unknown; stderr?: unknown };
+  const stderr =
+    typeof candidate.stderr === "string"
+      ? candidate.stderr
+      : Buffer.isBuffer(candidate.stderr)
+        ? candidate.stderr.toString("utf8")
+        : "";
+  return `${typeof candidate.message === "string" ? candidate.message : ""}\n${stderr}`;
+}
+
+function detectGitWorkspace(cwd: string): GitWorkspaceDetection {
   try {
-    const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd,
-      encoding: "utf8",
-    }).trim();
-    const hash = createHash("sha256");
-    hash.update(execFileSync("git", ["rev-parse", "HEAD"], { cwd: root }));
-    hash.update(
-      execFileSync("git", ["diff", "--binary", "HEAD", "--"], {
-        cwd: root,
-        maxBuffer: 16 * 1024 * 1024,
-      }),
-    );
-    const untracked = execFileSync(
+    return {
+      kind: "git",
+      root: execFileSync("git", ["rev-parse", "--show-toplevel"], {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim(),
+    };
+  } catch (error) {
+    return /not a git repository/i.test(gitFailureText(error))
+      ? { kind: "non-git" }
+      : { kind: "unavailable" };
+  }
+}
+
+function gitSourceFingerprint(root: string): string | undefined {
+  try {
+    const current = execFileSync(
       "git",
-      ["ls-files", "--others", "--exclude-standard", "-z"],
-      { cwd: root, encoding: "utf8" },
-    )
+      [
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        ".",
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        maxBuffer: GIT_FINGERPRINT_MAX_BUFFER,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    // Staged deletions disappear from the index, so keep their baseline paths
+    // in the fingerprint and represent their current bytes as deterministically
+    // missing, just like an unstaged deletion of a tracked path.
+    const stagedDeletions = execFileSync(
+      "git",
+      ["diff", "--cached", "--name-only", "--diff-filter=D", "-z", "--", "."],
+      {
+        cwd: root,
+        encoding: "utf8",
+        maxBuffer: GIT_FINGERPRINT_MAX_BUFFER,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const listed = `${current}${stagedDeletions}`
       .split("\0")
       .filter(Boolean)
-      .filter((relative) => !relative.startsWith(".pi/goal/"))
-      .sort((left, right) => left.localeCompare(right));
-    for (const relative of untracked) {
+      .filter((relative) => !extensionRuntimePath(relative));
+    const sourcePaths = [...new Set(listed)].sort((left, right) =>
+      left.localeCompare(right),
+    );
+    const hash = createHash("sha256");
+    for (const relative of sourcePaths) {
       const path = join(root, relative);
-      const metadata = statSync(path);
       hash.update(relative);
+      let metadata: ReturnType<typeof lstatSync>;
+      try {
+        metadata = lstatSync(path);
+      } catch (error) {
+        if (
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          error.code === "ENOENT"
+        ) {
+          hash.update("missing");
+          continue;
+        }
+        throw error;
+      }
       hash.update(`${metadata.mode}:${metadata.size}`);
-      if (metadata.isFile()) hashFileInto(hash, path);
+      if (metadata.isSymbolicLink()) hash.update(readlinkSync(path));
+      else if (metadata.isFile()) hashFileInto(hash, path);
     }
     return hash.digest("hex");
   } catch {
-    // Non-Git workspaces still need pause/resume freshness. Hash the local
-    // workspace deterministically while excluding runtime/package caches and
-    // extension-owned goal state that changes during the lifecycle itself.
-    try {
-      const root = resolve(cwd);
-      const hash = createHash("sha256");
-      const walk = (directory: string, prefix = "") => {
-        const entries = readdirSync(directory, { withFileTypes: true }).sort(
-          (left, right) => left.name.localeCompare(right.name),
-        );
-        for (const entry of entries) {
-          if (
-            !prefix &&
-            [".git", ".pi", "node_modules"].includes(entry.name)
-          )
-            continue;
-          const path = join(directory, entry.name);
-          const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
-          const metadata = lstatSync(path);
+    return undefined;
+  }
+}
+
+function localSourceFingerprint(cwd: string): string | undefined {
+  try {
+    const root = resolve(cwd);
+    const hash = createHash("sha256");
+    const walk = (directory: string, prefix = "") => {
+      const entries = readdirSync(directory, { withFileTypes: true }).sort(
+        (left, right) => left.name.localeCompare(right.name),
+      );
+      for (const entry of entries) {
+        if (!prefix && [".git", "node_modules"].includes(entry.name)) continue;
+        const path = join(directory, entry.name);
+        const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (extensionRuntimePath(relativePath)) continue;
+        const metadata = lstatSync(path);
+        if (metadata.isDirectory()) walk(path, relativePath);
+        else {
           hash.update(relativePath);
           hash.update(`${metadata.mode}:${metadata.size}`);
           if (metadata.isSymbolicLink()) hash.update(readlinkSync(path));
-          else if (metadata.isDirectory()) walk(path, relativePath);
           else if (metadata.isFile()) hashFileInto(hash, path);
         }
-      };
-      walk(root);
-      return hash.digest("hex");
-    } catch {
-      // Fail closed: two unavailable snapshots never compare as unchanged.
-      return `unavailable:${Date.now()}:${Math.random()}`;
-    }
+      }
+    };
+    walk(root);
+    return hash.digest("hex");
+  } catch {
+    return undefined;
   }
+}
+
+export function sourceFingerprint(cwd: string): string | undefined {
+  const workspace = detectGitWorkspace(cwd);
+  if (workspace.kind === "unavailable") return undefined;
+  if (workspace.kind === "non-git") return localSourceFingerprint(cwd);
+  return gitSourceFingerprint(workspace.root);
 }
 
 export async function transitionGoalPause(
@@ -392,22 +722,39 @@ export async function transitionGoalPause(
   currentSession: string,
   action: "pause" | "resume",
   reason: string,
+  mutationAllowed?: () => boolean,
 ): Promise<void> {
   if (action === "pause") {
+    const fingerprint = sourceFingerprint(cwd);
     await updateGoalFields(
       cwd,
       snapshot.revision,
       {
         status: "paused",
-        pause_fingerprint: sourceFingerprint(cwd),
-        last_reason: reason,
+        pause_fingerprint: fingerprint ?? "unavailable",
+        pause_source_unavailable: !fingerprint,
+        last_reason: fingerprint ? reason : `${reason}; source fingerprint unavailable`,
       },
       currentSession,
+      mutationAllowed,
     );
     return;
   }
+  if (!new Set(["paused", "blocked", "budget"]).has(snapshot.status))
+    throw new Error(
+      `Only paused, blocked, or budget-attention goals can resume; current status is ${snapshot.status}.`,
+    );
+  const currentFingerprint = sourceFingerprint(cwd);
+  const resumeFingerprint =
+    snapshot.status === "paused"
+      ? snapshot.fields.pause_fingerprint
+      : snapshot.fields.source_fingerprint;
   const changedWhilePaused =
-    snapshot.fields.pause_fingerprint !== sourceFingerprint(cwd);
+    !currentFingerprint ||
+    !resumeFingerprint ||
+    resumeFingerprint === "unavailable" ||
+    snapshot.fields.pause_source_unavailable === "true" ||
+    resumeFingerprint !== currentFingerprint;
   const sourceRevision =
     Number(snapshot.fields.source_revision ?? "0") +
     (changedWhilePaused ? 1 : 0);
@@ -416,18 +763,26 @@ export async function transitionGoalPause(
     snapshot.revision,
     {
       status: "active",
+      iteration: 1,
+      last_continuation_leaf: "",
+      last_progress_gate: "",
+      last_gate: "resumed",
+      last_verdict: "not_yet",
       ...(changedWhilePaused
         ? {
             source_revision: sourceRevision,
             validated_revision: -1,
             reviewed_revision: -1,
             double_checked_revision: -1,
-            last_reason: `resumed after source changed; downstream evidence invalidated at revision ${sourceRevision}`,
+            review_round: 0,
+            source_fingerprint: currentFingerprint ?? "",
+            last_reason: `resumed after source changed or became unverifiable; downstream evidence invalidated at revision ${sourceRevision}`,
           }
         : { last_reason: reason }),
       stall_count: 0,
     },
     currentSession,
+    mutationAllowed,
   );
 }
 
@@ -457,40 +812,34 @@ function goalContext(
     snapshot.originalRequest.length <= 2000
       ? snapshot.originalRequest
       : `${snapshot.originalRequest.slice(0, 1600)}\n… [directive truncated; canonical bytes remain in ${snapshot.path}]`;
-  return `[SYSTEM GOAL RUNTIME]\nAuthoritative directive:\n${directive}\n\nphase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"} · checklistRevision=${snapshot.fields.checklist_revision ?? "0"} · planApproved=${snapshot.fields.plan_approved ?? "false"} · promptCouncil=${snapshot.fields.prompt_council ?? "optional"} · reviewMode=${snapshot.fields.review_mode ?? "final-only"} · qualityRound=${snapshot.fields.review_round ?? "0"}/${snapshot.fields.max_review_rounds ?? "3"} · doubleCheckStarted=${snapshot.fields.double_check_started ?? "false"} · artifactDirectory=${join(dirname(snapshot.path), "artifacts")}.\nUse goal_gate for transitions; prose cannot complete the goal. Derive missing MUST requirements only when they are necessary for the requested observable result or safety; do not broaden product scope. Inspect logical invariants, callers, negative paths, integration wiring, and relevant simplicity/cohesion/duplication risks. Prompt council is skipped unless research_ready explicitly marks it required. Goal delegation runs foreground. Do not mutate before plan_ready, relaunch completed work, or create a second controller. Final-only review is the default. The double-check phase must run the expanded double-check skill; any repair rolls the phase back to fresh validation and review.`;
+  return `[SYSTEM GOAL RUNTIME]\nAuthoritative directive:\n${directive}\n\nphase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"} · checklistRevision=${snapshot.fields.checklist_revision ?? "0"} · planApproved=${snapshot.fields.plan_approved ?? "false"} · promptCouncil=${snapshot.fields.prompt_council ?? "optional"} · reviewMode=${snapshot.fields.review_mode ?? "final-only"} · qualityRound=${snapshot.fields.review_round ?? "0"} · doubleCheckStarted=${snapshot.fields.double_check_started ?? "false"} · artifactDirectory=${join(dirname(snapshot.path), "artifacts")}.\nUse goal_gate for transitions; prose cannot complete the goal. Derive missing MUST requirements only when they are necessary for the requested observable result or safety; do not broaden product scope. Inspect logical invariants, callers, negative paths, integration wiring, and relevant simplicity/cohesion/duplication risks. Prompt council is skipped unless research_ready explicitly marks it required. Source edits remain available throughout the workflow; every byte change invalidates downstream proof. Do not relaunch completed work or create a second controller. Final-only review is the default. The double-check phase must run the expanded double-check skill; any repair rolls the phase back to fresh validation and review.`;
 }
 
 async function continueActiveGoal(
   pi: ExtensionAPI,
   queue: QueueState,
   ctx: ExtensionContext,
+  leaseCurrent: () => boolean = () => true,
+  deliveryAllowed: () => boolean = leaseCurrent,
 ): Promise<void> {
-  if (!ctx.isIdle()) return;
+  if (!leaseCurrent() || !ctx.isIdle()) return;
   queue.active = false;
   try {
     const snapshot = await readGoalSnapshot(ctx.cwd, sessionId(ctx));
+    if (!leaseCurrent()) return;
     if (snapshot.status !== "active") return;
     const fields = snapshot.fields;
     const currentSession = sessionId(ctx);
     if (!goalBelongsToSession(fields, currentSession)) return;
-    try {
-      await assertRepositoryGoalOwner(ctx.cwd, currentSession);
-    } catch (error) {
-      await updateGoalFields(
-        ctx.cwd,
-        snapshot.revision,
-        {
-          status: "paused",
-          last_verdict: "blocked",
-          last_reason: String(error),
-        },
-        currentSession,
-      );
-      ctx.ui.notify("/goal paused because another session owns this repository.", "warning");
-      return;
-    }
     const leaf = settledLeaf(ctx);
     if (fields.last_continuation_leaf === leaf) return;
+    if (!deliveryAllowed()) {
+      ctx.ui.notify(
+        "/goal continuation remains pending for this session and will resume on its next safe foreground turn.",
+        "info",
+      );
+      return;
+    }
 
     const iteration = parsePositiveInteger(fields.iteration, 1);
     const maxIterations = parsePositiveInteger(fields.max_iterations, 25);
@@ -505,7 +854,9 @@ async function continueActiveGoal(
           last_gate: "budget",
         },
         sessionId(ctx),
+        deliveryAllowed,
       );
+      if (!leaseCurrent()) return;
       ctx.ui.notify("/goal stopped: iteration budget reached", "warning");
       return;
     }
@@ -521,16 +872,19 @@ async function continueActiveGoal(
         ctx.cwd,
         snapshot.revision,
         {
-          status: "blocked",
+          status: "active",
           stall_count: stallCount,
-          last_verdict: "blocked",
+          last_continuation_leaf: leaf,
+          last_verdict: "not_yet",
           last_reason:
-            "one settled increment produced no new gate/evidence; inspect the blocker before resuming",
+            "continuation paused after one evidence-free increment; provide new evidence, a source change, or a concrete recovery instruction to resume",
         },
         sessionId(ctx),
+        deliveryAllowed,
       );
+      if (!leaseCurrent()) return;
       ctx.ui.notify(
-        "/goal blocked after one evidence-free increment",
+        "/goal continuation paused after one evidence-free increment; the goal remains active",
         "warning",
       );
       return;
@@ -548,7 +902,31 @@ async function continueActiveGoal(
         last_progress_gate: lastGate,
       },
       sessionId(ctx),
+      deliveryAllowed,
     );
+    if (!deliveryAllowed()) {
+      await updateGoalFields(
+        ctx.cwd,
+        next.revision,
+        {
+          iteration,
+          conversation_id: fields.conversation_id ?? "",
+          last_continuation_leaf: fields.last_continuation_leaf ?? "",
+          stall_count: fields.stall_count ?? 0,
+          last_progress_gate: fields.last_progress_gate ?? "",
+          last_reason:
+            "continuation remains pending until this session can resume safely",
+        },
+        sessionId(ctx),
+        leaseCurrent,
+      );
+      if (leaseCurrent())
+        ctx.ui.notify(
+          "/goal continuation remains pending for this session and will resume on its next safe foreground turn.",
+          "info",
+        );
+      return;
+    }
     const condition =
       extractGoalSection(next.text, "Condition") || "Continue the active goal.";
     const reason = next.fields.last_reason || "not yet";
@@ -559,21 +937,40 @@ async function continueActiveGoal(
       ? `/skill:double-check Audit the active canonical /goal against its persisted directive, current checklist, actual diff, and current source revision. Repair only confirmed in-scope defects through the existing writer authority. If source changes, return to fresh validation and independent review; otherwise record the final verdict with goal_gate.`
       : `[ /goal iteration ${nextIteration}/${maxIterations} | phase=${next.phase} | not yet: ${reason} ]\nCondition:\n${condition}\n\nContinue through exactly one next missing runtime gate. Do not relaunch completed work. If no measurable gate or evidence can advance, block with the concrete reason.`;
     try {
+      if (!deliveryAllowed()) return;
       queueFollowUp(pi, queue, prompt, launchDoubleCheck);
     } catch (error) {
+      if (!deliveryAllowed()) return;
       await updateGoalFields(
         ctx.cwd,
         next.revision,
         {
-          status: "blocked",
-          last_verdict: "blocked",
-          last_reason: `continuation queue failed: ${String(error)}`,
+          // A local Pi enqueue failure proves no workflow or evidence defect.
+          // Roll back this exact continuation receipt so a later settled turn
+          // can retry, rather than manufacturing a terminal blocker.
+          status: "active",
+          iteration,
+          last_continuation_leaf: fields.last_continuation_leaf ?? "",
+          stall_count: fields.stall_count ?? 0,
+          last_progress_gate: "",
+          last_verdict: "not_yet",
+          last_reason: `continuation queue failed; retry remains available: ${String(error)}`,
         },
         sessionId(ctx),
+        deliveryAllowed,
       );
+      if (!leaseCurrent()) return;
       throw error;
     }
   } catch (error) {
+    if (!leaseCurrent()) return;
+    if (!deliveryAllowed()) {
+      ctx.ui.notify(
+        "/goal continuation remains pending for this session and will resume on its next safe foreground turn.",
+        "info",
+      );
+      return;
+    }
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
       ctx.ui.notify(`/goal continuation failed: ${String(error)}`, "error");
   }
@@ -748,6 +1145,10 @@ function activeController(
   return Boolean(activeControllerState(entries));
 }
 
+function missingGoalState(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
+
 async function createCanonicalGoal(
   cwd: string,
   directive: string,
@@ -771,7 +1172,8 @@ async function createCanonicalGoal(
   let existing: Awaited<ReturnType<typeof readGoalSnapshot>> | undefined;
   try {
     existing = await readGoalSnapshot(cwd, currentSession);
-  } catch {
+  } catch (error) {
+    if (!missingGoalState(error)) throw error;
     // No session-owned goal exists yet.
   }
   if (existing && !terminal.has(existing.status)) {
@@ -798,16 +1200,37 @@ async function createCanonicalGoal(
   });
 }
 
+export type GoalOperationFence = Readonly<{
+  live: () => boolean;
+  deliveryAllowed?: () => boolean;
+}>;
+
+function defaultGoalOperationFence(ctx: ExtensionContext): GoalOperationFence {
+  // Goal's exported command paths can be called by compatibility extensions
+  // that do not own a verified recipient lease. Persist safely, but never
+  // deliver through Pi without an explicit current-session proof.
+  const live = liveSessionFence(ctx);
+  return { live, deliveryAllowed: live };
+}
+
+function requireLiveGoalOperation(fence: GoalOperationFence): void {
+  if (!fence.live())
+    throw new Error("The goal session has shut down; its operation was cancelled.");
+}
+
 export async function runDevelopCommand(
   pi: ExtensionAPI,
   args: string,
   ctx: ExtensionCommandContext,
+  fence = defaultGoalOperationFence(ctx),
 ): Promise<void> {
-  const value = args.trim();
-  if (!new Set(["queue", "queued"]).has(value.toLowerCase())) {
-    await runGoalCommand(pi, args, ctx);
-    return;
-  }
+  return withGoalMutationFence(fence.live, async () => {
+    requireLiveGoalOperation(fence);
+    const value = args.trim();
+    if (!new Set(["queue", "queued"]).has(value.toLowerCase())) {
+      await runGoalCommand(pi, args, ctx, fence);
+      return;
+    }
   const currentSession = sessionId(ctx);
   if (!currentSession) {
     ctx.ui.notify(
@@ -818,6 +1241,7 @@ export async function runDevelopCommand(
   }
   try {
     const existing = await readGoalSnapshot(ctx.cwd, currentSession);
+    requireLiveGoalOperation(fence);
     if (!new Set(["achieved", "cleared", "impossible"]).has(existing.status)) {
       ctx.ui.notify(
         "An owned goal is already nonterminal. Add work to that goal explicitly instead of replacing it from the queue.",
@@ -825,7 +1249,8 @@ export async function runDevelopCommand(
       );
       return;
     }
-  } catch {
+  } catch (error) {
+    if (!missingGoalState(error)) throw error;
     // No session goal exists yet.
   }
   if (activeController(ctx.sessionManager.getEntries())) {
@@ -836,6 +1261,7 @@ export async function runDevelopCommand(
     return;
   }
   const ledger = await readTaskLedger(ctx.cwd, currentSession);
+  requireLiveGoalOperation(fence);
   const queued = readyTaskItems(ledger).filter((item) => item.mode === "task");
   if (queued.length === 0) {
     ctx.ui.notify(
@@ -858,28 +1284,40 @@ export async function runDevelopCommand(
       currentSession,
       { allowReplaceOwned: false },
     ));
+    requireLiveGoalOperation(fence);
+    retainCurrentGoalNativeReceipts(
+      liveSessionId(ctx),
+      goalIdentity(snapshot.fields),
+    );
     await promoteTaskItemsToGoal(
       ctx.cwd,
       currentSession,
       queued.map((item) => item.id),
       `promoted to goal ${snapshot.fields.original_request_sha256}`,
+      { mutationAllowed: fence.live },
     );
+    requireLiveGoalOperation(fence);
   } catch (error) {
     if (snapshot)
       await updateGoalFields(
         ctx.cwd,
         snapshot.revision,
         {
-          status: "blocked",
+          // Promotion did not establish ownership in the ledger. Clear this
+          // just-created shell so /develop queued can retry from the original
+          // durable queue instead of leaving a terminal workflow blocker.
+          status: "cleared",
           last_gate: "queue_promotion_failed",
-          last_verdict: "blocked",
-          last_reason: `queued task promotion failed safely: ${String(error)}`,
+          last_verdict: "not_yet",
+          last_reason: `queued task promotion failed; retry remains available: ${String(error)}`,
         },
         currentSession,
+        fence.live,
       ).catch(() => undefined);
     ctx.ui.notify(`Could not promote queued work safely: ${String(error)}`, "error");
     return;
   }
+  requireLiveGoalOperation(fence);
   pi.events.emit(DEVELOPER_STATE_CHANGED_EVENT, {
     source: "queue",
     reason: "ready tasks promoted to canonical goal",
@@ -887,15 +1325,26 @@ export async function runDevelopCommand(
     workspace: ctx.cwd,
   });
   const kickoff = `[ /goal started from queue | phase=${snapshot.phase} | revision=${snapshot.revision} ]\nComplete the intake contract from the persisted queued directive, preserve every bracketed queue ID in the goal checklist, then call goal_gate(action="contract_ready").`;
+  if (fence.deliveryAllowed?.() === false) {
+    ctx.ui.notify(
+      "/develop created the owned goal, but its kickoff remains pending until this session is live again.",
+      "info",
+    );
+    return;
+  }
   if (ctx.isIdle()) pi.sendUserMessage(kickoff);
   else pi.sendUserMessage(kickoff, { deliverAs: "followUp" });
+  });
 }
 
 export async function runGoalCommand(
   pi: ExtensionAPI,
   args: string,
   ctx: ExtensionCommandContext,
+  fence = defaultGoalOperationFence(ctx),
 ): Promise<void> {
+  return withGoalMutationFence(fence.live, async () => {
+  requireLiveGoalOperation(fence);
   const value = args.trim();
   const currentSession = sessionId(ctx);
   if (!currentSession) {
@@ -908,13 +1357,15 @@ export async function runGoalCommand(
   if (!value) {
     try {
       const snapshot = await readGoalSnapshot(ctx.cwd, sessionId(ctx));
+      requireLiveGoalOperation(fence);
       if (!goalBelongsToSession(snapshot.fields, currentSession))
         throw new Error("foreign goal");
       ctx.ui.notify(
         `/goal ${snapshot.status} · phase=${snapshot.phase} · revision=${snapshot.revision} · reason=${snapshot.fields.last_reason ?? "none"}`,
         "info",
       );
-    } catch {
+    } catch (error) {
+      if (!missingGoalState(error)) throw error;
       ctx.ui.notify(
         "No /goal state belongs to this session. Use /goal <directive>.",
         "info",
@@ -937,7 +1388,9 @@ export async function runGoalCommand(
     let snapshot;
     try {
       snapshot = await readGoalSnapshot(ctx.cwd, currentSession);
-    } catch {
+      requireLiveGoalOperation(fence);
+    } catch (error) {
+      if (!missingGoalState(error)) throw error;
       ctx.ui.notify(
         "No /goal state belongs to this session. Use /goal <directive>.",
         "info",
@@ -951,14 +1404,7 @@ export async function runGoalCommand(
       );
       return;
     }
-    if (value === "resume") {
-      try {
-        await assertRepositoryGoalOwner(ctx.cwd, currentSession);
-      } catch (error) {
-        ctx.ui.notify(String(error), "warning");
-        return;
-      }
-    }
+    requireLiveGoalOperation(fence);
     if (value === "pause")
       await transitionGoalPause(
         ctx.cwd,
@@ -1001,8 +1447,13 @@ export async function runGoalCommand(
   let snapshot;
   try {
     ({ snapshot } = await createCanonicalGoal(ctx.cwd, value, currentSession, {
-      allowReplaceOwned: true,
+      allowReplaceOwned: false,
     }));
+    requireLiveGoalOperation(fence);
+    retainCurrentGoalNativeReceipts(
+      liveSessionId(ctx),
+      goalIdentity(snapshot.fields),
+    );
   } catch (error) {
     ctx.ui.notify(String(error), "warning");
     return;
@@ -1011,8 +1462,16 @@ export async function runGoalCommand(
   // kickoff message concise so the first turn does not receive the same goal
   // directive as both a user follow-up and a system-prompt addition.
   const kickoff = `[ /goal started | phase=${snapshot.phase} | revision=${snapshot.revision} ]\nComplete the intake contract from the persisted original directive, ask only safety-critical clarifying questions, then call goal_gate(action="contract_ready").`;
+  if (fence.deliveryAllowed?.() === false) {
+    ctx.ui.notify(
+      "/goal created the owned state, but its kickoff remains pending until this session is live again.",
+      "info",
+    );
+    return;
+  }
   if (ctx.isIdle()) pi.sendUserMessage(kickoff);
   else pi.sendUserMessage(kickoff, { deliverAs: "followUp" });
+  });
 }
 
 function evidenceOfKind(
@@ -1031,6 +1490,24 @@ const liveNativeRunStatus = new Map<
   string,
   Map<string, "complete" | "failed">
 >();
+const MAX_LIVE_NATIVE_RECEIPTS_PER_SESSION = 256;
+
+function retainCurrentGoalNativeReceipts(
+  currentLiveSession: string,
+  goalId: string,
+): void {
+  const statuses = liveNativeRunStatus.get(currentLiveSession);
+  if (!statuses) return;
+  const prefix = `${goalId}\u0000`;
+  for (const key of [...statuses.keys()])
+    if (!key.startsWith(prefix)) statuses.delete(key);
+  for (const key of [...statuses.keys()].slice(
+    0,
+    -MAX_LIVE_NATIVE_RECEIPTS_PER_SESSION,
+  ))
+    statuses.delete(key);
+  if (statuses.size === 0) liveNativeRunStatus.delete(currentLiveSession);
+}
 
 function nativeReceiptGoalId(ctx: ExtensionContext): string {
   const goal = activeGoalForSession(ctx.cwd, sessionIdentity(ctx));
@@ -1046,58 +1523,222 @@ function recordLiveNativeReceipt(value: unknown): void {
   const record = value as Record<string, unknown>;
   if (
     typeof record.sessionId !== "string" ||
+    typeof record.liveSessionId !== "string" ||
+    record.liveSessionId.length === 0 ||
+    !authenticatesLiveSessionCapability(
+      record.liveSessionId,
+      record.liveSessionCapability,
+    ) ||
     typeof record.eventKey !== "string" ||
     record.eventKey.length === 0 ||
     typeof record.goalId !== "string" ||
     record.goalId.length === 0 ||
+    typeof record.workspace !== "string" ||
+    record.workspace.length === 0 ||
     !["complete", "failed"].includes(String(record.status)) ||
     !Array.isArray(record.runIds)
   )
     return;
+  const runIds = record.runIds.filter(
+    (runId): runId is string => typeof runId === "string" && Boolean(runId),
+  );
+  if (runIds.length === 0 || new Set(runIds).size !== record.runIds.length) return;
+  let durable: {
+    lanes?: Array<{
+      nativeRunId?: unknown;
+      nativeReceiptStatus?: unknown;
+      nativeReceiptEventKey?: unknown;
+      state?: unknown;
+      eventKeys?: unknown;
+    }>;
+  };
+  try {
+    const workspace = resolve(record.workspace);
+    const goal = activeGoalForSession(workspace, record.sessionId);
+    if (!goal || goalIdentity(goal.fields) !== record.goalId) return;
+    durable = JSON.parse(
+      readFileSync(goalChecklistPath(workspace, record.sessionId), "utf8"),
+    ) as typeof durable;
+  } catch {
+    return;
+  }
+  const status = record.status === "complete" ? "complete" : "failed";
+  if (
+    !Array.isArray(durable.lanes) ||
+    !runIds.every((runId) =>
+      durable.lanes!.some(
+        (lane) =>
+          lane.nativeRunId === runId &&
+          lane.nativeReceiptStatus === status &&
+          lane.nativeReceiptEventKey === record.eventKey &&
+          Array.isArray(lane.eventKeys) &&
+          lane.eventKeys.includes(record.eventKey) &&
+          (status === "complete"
+            ? lane.state === "terminal"
+            : lane.state === "failed"),
+      ),
+    )
+  )
+    return;
   const statuses =
-    liveNativeRunStatus.get(record.sessionId) ??
+    liveNativeRunStatus.get(record.liveSessionId) ??
     new Map<string, "complete" | "failed">();
-  for (const runId of record.runIds) {
-    if (typeof runId !== "string" || !runId) continue;
+  for (const runId of runIds) {
     statuses.set(
       nativeReceiptKey(record.goalId, runId),
-      record.status === "complete" ? "complete" : "failed",
+      status,
     );
   }
-  liveNativeRunStatus.set(record.sessionId, statuses);
+  liveNativeRunStatus.set(record.liveSessionId, statuses);
+  retainCurrentGoalNativeReceipts(record.liveSessionId, record.goalId);
 }
 
-function nativeRunRecorded(ctx: ExtensionContext, runId: string): boolean {
+async function nativeRunRecorded(
+  ctx: ExtensionContext,
+  runId: string,
+): Promise<boolean> {
   const currentSession = sessionIdentity(ctx);
   const goalId = nativeReceiptGoalId(ctx);
   if (!goalId) return false;
   const liveStatus = liveNativeRunStatus
-    .get(currentSession)
+    .get(liveSessionId(ctx))
     ?.get(nativeReceiptKey(goalId, runId));
   if (liveStatus) return liveStatus === "complete";
-  return completedNativeRunRecorded(
-    ctx.sessionManager.getEntries(),
-    currentSession,
-    goalId,
-    runId,
-  );
+  if (
+    completedNativeRunRecorded(
+      ctx.sessionManager.getEntries(),
+      currentSession,
+      goalId,
+      runId,
+    )
+  )
+    return true;
+  try {
+    const checklist = await readGoalChecklist(ctx.cwd, currentSession);
+    return checklist.lanes.some(
+      (lane) =>
+        lane.nativeRunId === runId &&
+        lane.nativeReceiptStatus === "complete" &&
+        Boolean(lane.nativeReceiptEventKey),
+    );
+  } catch {
+    return false;
+  }
 }
 
-function requireIndependentReview(
+async function requireIndependentReview(
   evidence: readonly GoalEvidence[],
   ctx: ExtensionContext,
-): void {
-  const review = evidence.find(
-    (item) =>
+): Promise<void> {
+  let review: GoalEvidence | undefined;
+  for (const item of evidence) {
+    if (
       item.reviewer &&
       item.runId &&
       !["parent", "self", "writer"].includes(item.reviewer.toLowerCase()) &&
-      nativeRunRecorded(ctx, item.runId),
-  );
+      (await nativeRunRecorded(ctx, item.runId))
+    ) {
+      review = item;
+      break;
+    }
+  }
   if (!review)
     throw new Error(
       "Independent reviewer identity must reference a completed native run receipt.",
     );
+}
+
+async function normalizeEvidenceArtifacts(
+  cwd: string,
+  currentSession: string,
+  action: GoalGateInput["action"],
+  evidence: readonly GoalEvidence[],
+): Promise<GoalEvidence[]> {
+  const inferredKind = action === "research_ready" ? "research" : undefined;
+  return Promise.all(evidence.map(async (item) => {
+    if (item.content === undefined && !item.artifact) return item;
+    const kind = item.kind ?? inferredKind;
+    if (!kind) return item;
+    const materialized = await materializeGoalArtifact(cwd, currentSession, kind, item);
+    if (item.digest && item.digest !== materialized.digest)
+      throw new Error(`${kind} artifact is not immutable/content-addressed: supplied digest conflicts with bytes.`);
+    return { ...item, kind, artifact: materialized.artifact, digest: materialized.digest };
+  }));
+}
+
+class MissingPrerequisitesError extends Error {
+  readonly prerequisites: string[];
+  constructor(prerequisites: string[]) {
+    super(`Missing prerequisites: ${prerequisites.join("; ")}`);
+    this.prerequisites = prerequisites;
+  }
+}
+
+const SOURCE_PROOF_ACTIONS = new Set<GoalGateInput["action"]>([
+  "increment_complete",
+  "execution_complete",
+  "validation_passed",
+  "review_passed",
+  "double_check_passed",
+  "achieved",
+]);
+
+async function requireFreshSourceProof(
+  snapshot: Awaited<ReturnType<typeof readGoalSnapshot>>,
+  ctx: ExtensionContext,
+  action: GoalGateInput["action"],
+): Promise<Awaited<ReturnType<typeof readGoalSnapshot>>> {
+  if (!SOURCE_PROOF_ACTIONS.has(action)) return snapshot;
+  const currentFingerprint = sourceFingerprint(ctx.cwd);
+  if (!currentFingerprint)
+    throw new MissingPrerequisitesError([
+      "source fingerprint unavailable; restore readable workspace bytes before recording proof",
+    ]);
+  const recordedFingerprint = snapshot.fields.source_fingerprint;
+  if (!recordedFingerprint)
+    throw new MissingPrerequisitesError([
+      "source fingerprint baseline unavailable; refresh the plan before recording proof",
+    ]);
+  if (recordedFingerprint === currentFingerprint) return snapshot;
+
+  const sourceRevision = Number(snapshot.fields.source_revision ?? "0") + 1;
+  await updateGoalFields(
+    ctx.cwd,
+    snapshot.revision,
+    {
+      phase: "execute",
+      source_revision: sourceRevision,
+      source_fingerprint: currentFingerprint,
+      validated_revision: -1,
+      reviewed_revision: -1,
+      double_checked_revision: -1,
+      review_round: 0,
+      double_check_started: false,
+      last_gate: "source_changed",
+      last_verdict: "not_yet",
+      last_reason: `current source bytes changed outside the recorded proof boundary; stale evidence invalidated at revision ${sourceRevision}`,
+    },
+    sessionId(ctx),
+  );
+  throw new MissingPrerequisitesError([
+    `source bytes changed; rerun execution proof, validation, review, and double-check for revision ${sourceRevision}`,
+  ]);
+}
+
+export function freshSourceCommitCheck(
+  snapshot: Awaited<ReturnType<typeof readGoalSnapshot>>,
+  ctx: ExtensionContext,
+  action: GoalGateInput["action"],
+): (() => void) | undefined {
+  if (!SOURCE_PROOF_ACTIONS.has(action)) return;
+  const expectedFingerprint = snapshot.fields.source_fingerprint;
+  return () => {
+    const currentFingerprint = sourceFingerprint(ctx.cwd);
+    if (!currentFingerprint || currentFingerprint !== expectedFingerprint)
+      throw new MissingPrerequisitesError([
+        "source bytes changed while this proof was being prepared; rerun the current-revision proof",
+      ]);
+  };
 }
 
 async function validateArtifacts(
@@ -1118,6 +1759,13 @@ async function validateArtifacts(
       !canonicalArtifactRoot.startsWith(`${workspace}${sep}`))
   )
     throw new Error("Goal artifact root escapes the canonical workspace.");
+  const missing = kinds
+    .filter((kind) => {
+      const item = evidenceOfKind(evidence, kind)[0];
+      return !item?.artifact && item?.content === undefined;
+    })
+    .map((kind) => `${kind} artifact or inline content is required`);
+  if (missing.length) throw new MissingPrerequisitesError(missing);
   for (const kind of kinds) {
     const item = evidenceOfKind(evidence, kind)[0];
     if (!item?.artifact || !item.digest)
@@ -1158,6 +1806,7 @@ function requirePhase(current: GoalPhase, expected: GoalPhase): void {
 async function applyGoalGate(
   input: GoalGateInput,
   ctx: ExtensionContext,
+  mutationAllowed?: () => boolean,
 ): Promise<Awaited<ReturnType<typeof readGoalSnapshot>>> {
   let snapshot;
   try {
@@ -1167,7 +1816,7 @@ async function applyGoalGate(
   }
   if (!goalBelongsToSession(snapshot.fields, sessionId(ctx)))
     throw new Error("No /goal owned by the current Pi session.");
-  if (snapshot.revision !== input.expectedRevision)
+  if (input.expectedRevision !== undefined && snapshot.revision !== input.expectedRevision)
     throw new Error(
       `Stale goal revision: expected ${input.expectedRevision}, current ${snapshot.revision}.`,
     );
@@ -1177,7 +1826,14 @@ async function applyGoalGate(
     );
   if (snapshot.status !== "active")
     throw new Error(`Goal is terminal: ${snapshot.status}.`);
-  const evidence = input.evidence ?? [];
+  snapshot = await requireFreshSourceProof(snapshot, ctx, input.action);
+  const proofCommitCheck = freshSourceCommitCheck(snapshot, ctx, input.action);
+  const evidence = await normalizeEvidenceArtifacts(
+    ctx.cwd,
+    sessionId(ctx),
+    input.action,
+    input.evidence ?? [],
+  );
   const sourceRevision = Number(snapshot.fields.source_revision ?? "0");
   const checklist = await readGoalChecklist(ctx.cwd, sessionId(ctx));
 
@@ -1344,6 +2000,11 @@ async function applyGoalGate(
   if (input.action === "research_ready") {
     requirePhase(snapshot.phase, "research");
     await validateArtifacts(ctx.cwd, evidence, ["research"], sessionId(ctx));
+    const fingerprint = sourceFingerprint(ctx.cwd);
+    if (!fingerprint)
+      throw new MissingPrerequisitesError([
+        "source fingerprint unavailable; restore readable workspace bytes before finishing research",
+      ]);
     const promptCouncil = input.promptCouncil ?? "skip";
     return updateGoalFields(
       ctx.cwd,
@@ -1353,7 +2014,7 @@ async function applyGoalGate(
         prompt_council: promptCouncil,
         last_gate: "research_ready",
         last_reason: input.summary,
-        research_fingerprint: sourceFingerprint(ctx.cwd),
+        research_fingerprint: fingerprint,
       },
       sessionId(ctx),
     );
@@ -1377,8 +2038,8 @@ async function applyGoalGate(
       !experts[0]?.runId ||
       !experts[1]?.runId ||
       experts[0].runId === experts[1].runId ||
-      !nativeRunRecorded(ctx, experts[0].runId) ||
-      !nativeRunRecorded(ctx, experts[1].runId)
+      !(await nativeRunRecorded(ctx, experts[0].runId)) ||
+      !(await nativeRunRecorded(ctx, experts[1].runId))
     )
       throw new Error(
         "Distinct completed native domain-genius and prompt-engineering-expert runs are required.",
@@ -1398,6 +2059,11 @@ async function applyGoalGate(
 
   if (input.action === "plan_ready") {
     requirePhase(snapshot.phase, "plan");
+    const fingerprint = sourceFingerprint(ctx.cwd);
+    if (!fingerprint)
+      throw new MissingPrerequisitesError([
+        "source fingerprint unavailable; restore readable workspace bytes before approving the plan baseline",
+      ]);
     await validateArtifacts(
       ctx.cwd,
       evidence,
@@ -1481,6 +2147,7 @@ async function applyGoalGate(
       {
         phase: "execute",
         plan_approved: true,
+        source_fingerprint: fingerprint,
         review_mode: input.reviewMode ?? "final-only",
         checklist_revision: next.revision + 1,
         last_gate: "plan_ready",
@@ -1492,13 +2159,13 @@ async function applyGoalGate(
 
   if (input.action === "increment_complete") {
     requirePhase(snapshot.phase, "execute");
-    if (input.sourceRevision !== sourceRevision)
+    if (input.sourceRevision !== undefined && input.sourceRevision !== sourceRevision)
       throw new Error(
         "Increment evidence is stale for the current source revision.",
       );
     requireSuccessfulCommand(evidence);
     if (snapshot.fields.review_mode === "per-increment")
-      requireIndependentReview(evidence, ctx);
+      await requireIndependentReview(evidence, ctx);
     if (
       !input.docsImpact ||
       (input.docsImpact.kind === "updated" &&
@@ -1524,7 +2191,7 @@ async function applyGoalGate(
           lane.acceptedRevision !== sourceRevision ||
           lane.promptArtifact !== task.promptArtifact ||
           lane.promptDigest !== task.promptDigest ||
-          !nativeRunRecorded(ctx, lane.nativeRunId))
+          !(await nativeRunRecorded(ctx, lane.nativeRunId)))
       )
         throw new Error(
           `Task ${id} lane acceptance is stale or not bound to its native run/prompt receipt.`,
@@ -1543,6 +2210,7 @@ async function applyGoalGate(
         ),
       }),
       sessionId(ctx),
+      { beforeCommit: proofCommitCheck },
     );
     return updateGoalFields(
       ctx.cwd,
@@ -1554,6 +2222,8 @@ async function applyGoalGate(
         unresolved_critical: input.unresolvedCritical ?? 0,
       },
       sessionId(ctx),
+      undefined,
+      proofCommitCheck,
     );
   }
 
@@ -1580,12 +2250,14 @@ async function applyGoalGate(
         last_reason: input.summary,
       },
       sessionId(ctx),
+      undefined,
+      proofCommitCheck,
     );
   }
 
   if (input.action === "validation_passed") {
     requirePhase(snapshot.phase, "validate");
-    if (input.sourceRevision !== sourceRevision)
+    if (input.sourceRevision !== undefined && input.sourceRevision !== sourceRevision)
       throw new Error("Validation is stale for the current source revision.");
     const current = await readGoalChecklist(ctx.cwd, sessionId(ctx));
     if (
@@ -1610,26 +2282,21 @@ async function applyGoalGate(
         last_reason: input.summary,
       },
       sessionId(ctx),
+      undefined,
+      proofCommitCheck,
     );
   }
 
   if (input.action === "review_passed") {
     requirePhase(snapshot.phase, "review");
-    if (input.sourceRevision !== sourceRevision)
+    if (input.sourceRevision !== undefined && input.sourceRevision !== sourceRevision)
       throw new Error("Review is stale for the current source revision.");
-    requireIndependentReview(evidence, ctx);
+    await requireIndependentReview(evidence, ctx);
     if ((input.unresolvedCritical ?? 0) !== 0)
       throw new Error("Review cannot pass with unresolved critical defects.");
     const reviewRound = Number(snapshot.fields.review_round ?? "0") + 1;
-    const maxReviewRounds = Number(snapshot.fields.max_review_rounds ?? "3");
-    if (
-      !Number.isInteger(reviewRound) ||
-      !Number.isInteger(maxReviewRounds) ||
-      reviewRound > maxReviewRounds
-    )
-      throw new Error(
-        `Quality convergence budget exhausted (${reviewRound - 1}/${maxReviewRounds} clean review rounds). Record a concrete blocker instead of looping.`,
-      );
+    if (!Number.isInteger(reviewRound) || reviewRound < 1)
+      throw new Error("Review round state is invalid.");
     return updateGoalFields(
       ctx.cwd,
       snapshot.revision,
@@ -1643,6 +2310,8 @@ async function applyGoalGate(
         last_reason: input.summary,
       },
       sessionId(ctx),
+      undefined,
+      proofCommitCheck,
     );
   }
 
@@ -1652,7 +2321,7 @@ async function applyGoalGate(
       throw new Error(
         "Double-check cannot pass until the dedicated double-check skill has expanded in its bounded final-check turn.",
       );
-    if (input.sourceRevision !== sourceRevision)
+    if (input.sourceRevision !== undefined && input.sourceRevision !== sourceRevision)
       throw new Error("Double-check is stale for the current source revision.");
     // The dedicated review phase already requires a fresh independent run.
     // The expanded double-check skill proves the final bytes with a rerunnable
@@ -1668,6 +2337,8 @@ async function applyGoalGate(
         last_reason: input.summary,
       },
       sessionId(ctx),
+      undefined,
+      proofCommitCheck,
     );
   }
 
@@ -1677,6 +2348,7 @@ async function applyGoalGate(
       sessionId(ctx),
       snapshot.revision,
       input.summary,
+      { beforeCommit: proofCommitCheck },
     );
     const current = await readGoalChecklist(ctx.cwd, sessionId(ctx));
     await completePromotedTaskItems(
@@ -1692,6 +2364,7 @@ async function applyGoalGate(
           )
           .map((item) => item.id),
       ),
+      { mutationAllowed },
     ).catch((error) =>
       ctx.ui.notify(
         `Goal achieved, but promoted queue receipts need reconciliation: ${String(error)}`,
@@ -1933,7 +2606,7 @@ function mutationToolCall(event: ToolCallEvent): boolean {
   );
 }
 
-async function sourceMutationScopeError(
+async function sourceMutationIntegrityError(
   event: ToolCallEvent,
   ctx: ExtensionContext,
 ): Promise<string | undefined> {
@@ -1952,11 +2625,27 @@ async function sourceMutationScopeError(
     !runtimeArtifactWrite(event, ctx.cwd, sessionId(ctx))
   )
     return "Goal state/checklist control files are extension-owned and cannot be edited by tools.";
-  const checklist = await readGoalChecklist(ctx.cwd, sessionId(ctx));
-  const patterns = checklist.items.flatMap((item) => item.allowedPaths);
-  if (!allowedPath(path, ctx.cwd, patterns))
-    return `Goal plan does not own mutation path: ${path}.`;
+  if (!allowedPath(path, ctx.cwd, ["**"]))
+    return `Goal mutation path escapes the canonical workspace or crosses an unsafe symlink: ${path}.`;
   return;
+}
+
+function runtimeScopeKey(ctx: ExtensionContext): string {
+  let workspace = resolve(ctx.cwd);
+  try {
+    workspace = realpathSync(workspace);
+  } catch {
+    // A missing workspace will fail later integrity checks; keep the resolved
+    // identity deterministic for pending-call cleanup.
+  }
+  return `${liveSessionId(ctx)}\u0000${workspace}`;
+}
+
+function pendingFingerprintKey(
+  ctx: ExtensionContext,
+  toolCallId: string,
+): string {
+  return `${runtimeScopeKey(ctx)}\u0000${toolCallId}`;
 }
 
 async function validateSubagentPromptReceipt(
@@ -2030,10 +2719,6 @@ async function goalToolCall(
         "Goal state/checklist control files are extension-owned and cannot be edited by tools.",
     };
   if (event.toolName === "subagent") {
-    const input = event.input as Record<string, unknown>;
-    // Goal phase transitions depend on child output. Detached execution let the
-    // parent settle and relaunch work before the first child finished.
-    if (input.action === undefined) input.async = false;
     if (snapshot.phase === "execute") {
       const promptReceiptError = await validateSubagentPromptReceipt(event, ctx);
       if (promptReceiptError) return { block: true, reason: promptReceiptError };
@@ -2043,62 +2728,37 @@ async function goalToolCall(
     event.toolName === "bash"
       ? (event.input as { command?: unknown }).command
       : undefined;
-  if (snapshot.fields.plan_approved === "true") {
-    const scopeError = await sourceMutationScopeError(event, ctx);
-    if (scopeError) return { block: true, reason: scopeError };
-    if (typeof command === "string") {
-      const checklist = await readGoalChecklist(ctx.cwd, sessionId(ctx));
-      const patterns = checklist.items.flatMap((item) => item.allowedPaths);
-      const installArgv = singleArgv(command);
-      const scopedInstall =
-        installArgv?.[0] === "npm" &&
-        installArgv[1] === "install" &&
-        allowedPath("package.json", ctx.cwd, patterns) &&
-        allowedPath("package-lock.json", ctx.cwd, patterns);
-      // Bash has no path-level mutation contract. Keep execution fail-closed:
-      // read-only inspection, declared build/test commands, and the one
-      // explicitly scoped dependency install are the only active-goal cases.
-      if (
-        !inspectionCommand(command) &&
-        !safeBuildCommand(command) &&
-        !scopedInstall
-      )
-        return {
-          block: true,
-          reason:
-            "Active /goal Bash is limited to inspection, declared build/test commands, or a plan-owned npm install; use scoped edit/write for mutations.",
-        };
-    }
-  } else {
-    if (
-      mutationToolCall(event) &&
-      !runtimeArtifactWrite(event, ctx.cwd, sessionId(ctx))
-    )
+  const integrityError = await sourceMutationIntegrityError(event, ctx);
+  if (integrityError) return { block: true, reason: integrityError };
+  if (
+    typeof command === "string" &&
+    !inspectionCommand(command) &&
+    !safeBuildCommand(command, ctx.cwd)
+  )
       return {
         block: true,
-        reason: "/goal blocks source mutation until plan_ready.",
+        reason:
+          "Active /goal Bash is limited to inspection plus declared or standard build/test/validation runners; use path-scoped tools for source mutation.",
       };
-    if (
-      typeof command === "string" &&
-      !inspectionCommand(command) &&
-      !safeBuildCommand(command)
-    )
-      return {
-        block: true,
-        reason: "/goal planning allows inspection/test Bash only.",
-      };
-  }
   // Allowed build/test/install commands may still rewrite generated source.
   // Fingerprint every non-inspection Bash call and invalidate only when bytes
   // actually changed; never trust a command label as proof of immutability.
   const mutationPossible =
     mutationToolCall(event) ||
     (typeof command === "string" && !inspectionCommand(command));
-  if (mutationPossible)
-    pending.set(event.toolCallId, {
-      before: sourceFingerprint(ctx.cwd),
+  if (mutationPossible) {
+    const before = sourceFingerprint(ctx.cwd);
+    if (!before)
+      return {
+        block: true,
+        reason:
+          "Source fingerprint unavailable; restore readable workspace bytes before mutation.",
+      };
+    pending.set(pendingFingerprintKey(ctx, event.toolCallId), {
+      before,
       mutationPossible,
     });
+  }
 }
 
 async function goalToolResult(
@@ -2106,11 +2766,12 @@ async function goalToolResult(
   ctx: ExtensionContext,
   pending: Map<string, Fingerprint>,
 ): Promise<void> {
-  const tracked = pending.get(event.toolCallId);
-  pending.delete(event.toolCallId);
+  const key = pendingFingerprintKey(ctx, event.toolCallId);
+  const tracked = pending.get(key);
+  pending.delete(key);
   if (!tracked || !tracked.mutationPossible) return;
   const after = sourceFingerprint(ctx.cwd);
-  if (after === tracked.before) return;
+  if (after && after === tracked.before) return;
   try {
     const snapshot = await readGoalSnapshot(ctx.cwd, sessionId(ctx));
     if (
@@ -2130,13 +2791,15 @@ async function goalToolResult(
       {
         phase,
         source_revision: sourceRevision,
+        source_fingerprint: after ?? "unavailable",
         validated_revision: -1,
         reviewed_revision: -1,
         double_checked_revision: -1,
+        review_round: 0,
         double_check_started: false,
         last_gate: "source_changed",
         last_verdict: "not_yet",
-        last_reason: `source changed; current task proof and downstream evidence are stale at revision ${sourceRevision}${phase === "execute" ? "; returning to execution proof, validation, and independent review" : ""}`,
+        last_reason: `${after ? "source changed" : "source fingerprint became unavailable"}; current task proof and downstream evidence are stale at revision ${sourceRevision}${phase === "execute" ? "; returning to execution proof, validation, and independent review" : ""}`,
       },
       sessionId(ctx),
     );
@@ -2146,12 +2809,66 @@ async function goalToolResult(
 }
 
 export default function goalExtension(pi: ExtensionAPI): void {
-  const queue: QueueState = { active: false };
+  type LiveGeneration = Readonly<{
+    identity: string;
+    generation: number;
+    live: boolean;
+  }>;
+  const queues = new Map<string, QueueState>();
   const pending = new Map<string, Fingerprint>();
   const workspaceBindings = new Map<string, string>();
   const workspaceBindingRequests = new Map<string, string>();
   const goalStartQueues = new Map<string, Promise<void>>();
-  const unsubscribeNativeReceipts = pi.events.on(
+  const liveGenerations = new WeakMap<object, LiveGeneration>();
+  let nextLiveGeneration = 0;
+
+  const renewLiveGeneration = (ctx: ExtensionContext): LiveGeneration => {
+    const generation = Object.freeze({
+      identity: liveSessionId(ctx),
+      generation: ++nextLiveGeneration,
+      live: true,
+    });
+    liveGenerations.set(ctx.sessionManager as object, generation);
+    return generation;
+  };
+  const liveGenerationFor = (
+    ctx: ExtensionContext,
+  ): LiveGeneration | undefined => {
+    const manager = ctx.sessionManager as object;
+    const current = liveGenerations.get(manager);
+    if (current) return current.live ? current : undefined;
+    return renewLiveGeneration(ctx);
+  };
+  const retireLiveGeneration = (ctx: ExtensionContext): void => {
+    const manager = ctx.sessionManager as object;
+    const current = liveGenerations.get(manager);
+    liveGenerations.set(
+      manager,
+      Object.freeze({
+        identity: current?.identity ?? liveSessionId(ctx),
+        generation: current?.generation ?? ++nextLiveGeneration,
+        live: false,
+      }),
+    );
+  };
+  const operationFenceFor = (ctx: ExtensionContext): GoalOperationFence => {
+    const generation = liveGenerationFor(ctx);
+    if (!generation)
+      throw new Error("The goal session has already shut down.");
+    const capability = liveSessionCapability(ctx);
+    const leaseCurrent = () =>
+      liveGenerations.get(ctx.sessionManager as object) === generation &&
+      generation.live &&
+      // Reuse the shared verifier rather than trusting a durable session ID.
+      authenticatesLiveSessionCapability(generation.identity, capability);
+    return {
+      live: leaseCurrent,
+      // Pi binds this API to the captured AgentSession runner. Another live
+      // session owns a distinct runner and cannot receive this delivery.
+      deliveryAllowed: leaseCurrent,
+    };
+  };
+  pi.events.on(
     CONDUCTOR_NATIVE_RECEIPT_EVENT,
     recordLiveNativeReceipt,
   );
@@ -2173,7 +2890,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
   };
 
   const contextFor = <T extends ExtensionContext>(ctx: T): T => {
-    const workspace = workspaceBindings.get(sessionId(ctx));
+    const workspace = workspaceBindings.get(liveSessionId(ctx));
     return workspace
       ? contextAtWorkspace(ctx, workspace)
       : contextAtPreferredWorkspace(ctx);
@@ -2182,12 +2899,26 @@ export default function goalExtension(pi: ExtensionAPI): void {
   pi.registerCommand("goal", {
     description:
       "Start, inspect, pause, resume, or clear the session-owned Pi goal loop",
-    handler: (args, ctx) => runGoalCommand(pi, args, contextFor(ctx)),
+    handler: async (args, ctx) => {
+      const goalCtx = contextFor(ctx);
+      try {
+        await runGoalCommand(pi, args, goalCtx, operationFenceFor(goalCtx));
+      } catch (error) {
+        goalCtx.ui.notify(String(error), "warning");
+      }
+    },
   });
   pi.registerCommand("develop", {
     description:
       "Run one or many engineering tasks through the canonical bounded /goal loop; use /develop queued to promote dependency-ready tracked tasks",
-    handler: (args, ctx) => runDevelopCommand(pi, args, contextFor(ctx)),
+    handler: async (args, ctx) => {
+      const goalCtx = contextFor(ctx);
+      try {
+        await runDevelopCommand(pi, args, goalCtx, operationFenceFor(goalCtx));
+      } catch (error) {
+        goalCtx.ui.notify(String(error), "warning");
+      }
+    },
   });
 
   pi.registerTool({
@@ -2203,21 +2934,29 @@ export default function goalExtension(pi: ExtensionAPI): void {
       "goal_start creates state only; use goal_gate for every later phase transition.",
     ],
     parameters: GoalStartInputSchema,
-    async execute(_id, input: GoalStartInput, _signal, _onUpdate, ctx) {
+    async execute(_id, input: GoalStartInput, signal, _onUpdate, ctx) {
       const currentSession = sessionId(ctx);
+      const currentLiveSession = liveSessionId(ctx);
       if (!currentSession)
         throw new Error(
           "goal_start requires a stable Pi session identity.",
         );
-      return serializeGoalStart(currentSession, async () => {
+      const baseFence = operationFenceFor(ctx);
+      const fence: GoalOperationFence = {
+        ...baseFence,
+        live: () => baseFence.live() && !signal?.aborted,
+      };
+      return withGoalMutationFence(fence.live, () => serializeGoalStart(currentLiveSession, async () => {
+        requireLiveGoalOperation(fence);
         const workspace = resolveGitWorkspace(ctx.cwd, input.workspace);
-        const boundWorkspace = workspaceBindings.get(currentSession);
+        const boundWorkspace = workspaceBindings.get(currentLiveSession);
         if (boundWorkspace && boundWorkspace !== workspace) {
           try {
             const boundGoal = await readGoalSnapshot(
               boundWorkspace,
               currentSession,
             );
+            requireLiveGoalOperation(fence);
             if (
               !["achieved", "cleared", "impossible"].includes(boundGoal.status)
             )
@@ -2226,6 +2965,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
               );
           } catch (error) {
             if (/nonterminal goal/.test(String(error))) throw error;
+            requireLiveGoalOperation(fence);
           }
         }
         const controller = activeControllerState(
@@ -2242,26 +2982,36 @@ export default function goalExtension(pi: ExtensionAPI): void {
           currentSession,
           { requestId: input.requestId },
         );
+        requireLiveGoalOperation(fence);
+        retainCurrentGoalNativeReceipts(
+          currentLiveSession,
+          goalIdentity(snapshot.fields),
+        );
         pi.events.emit(GOAL_WORKSPACE_BOUND_EVENT, {
           version: 1,
           sessionId: currentSession,
+          liveSessionId: currentLiveSession,
+          liveSessionCapability: liveSessionCapability(ctx),
           workspace,
           requestId: input.requestId,
         });
         if (
-          workspaceBindings.get(currentSession) !== workspace ||
-          workspaceBindingRequests.get(currentSession) !== input.requestId
+          workspaceBindings.get(currentLiveSession) !== workspace ||
+          workspaceBindingRequests.get(currentLiveSession) !== input.requestId
         ) {
-          workspaceBindings.set(currentSession, workspace);
-          workspaceBindingRequests.set(currentSession, input.requestId);
-          pi.appendEntry(GOAL_BINDING_ENTRY, {
-            version: 1,
-            sessionId: currentSession,
-            workspace,
-            requestId: input.requestId,
-            createdAt: new Date().toISOString(),
-          });
+          requireLiveGoalOperation(fence);
+          workspaceBindings.set(currentLiveSession, workspace);
+          workspaceBindingRequests.set(currentLiveSession, input.requestId);
+          if (fence.deliveryAllowed?.())
+            pi.appendEntry(GOAL_BINDING_ENTRY, {
+              version: 1,
+              sessionId: currentSession,
+              workspace,
+              requestId: input.requestId,
+              createdAt: new Date().toISOString(),
+            });
         }
+        requireLiveGoalOperation(fence);
         ctx.ui.setStatus(
           STATUS_KEY,
           `goal:${snapshot.phase} · r${snapshot.revision} · ${snapshot.status}`,
@@ -2282,7 +3032,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
             statePath: goalStatePath(workspace, currentSession),
           },
         };
-      });
+      }));
     },
   });
 
@@ -2301,41 +3051,69 @@ export default function goalExtension(pi: ExtensionAPI): void {
     parameters: GoalGateInputSchema,
     async execute(_id, input, _signal, _onUpdate, ctx) {
       const goalCtx = contextFor(ctx);
-      const snapshot = await applyGoalGate(input, goalCtx);
-      pi.events.emit(DEVELOPER_STATE_CHANGED_EVENT, {
-        source: "goal",
-        reason: input.action,
-        sessionId: sessionId(goalCtx),
-        workspace: goalCtx.cwd,
-      });
-      ctx.ui.setStatus(
-        STATUS_KEY,
-        `goal:${snapshot.phase} · r${snapshot.revision} · ${snapshot.status}`,
-      );
-      return {
-        content: [
-          {
-            type: "text",
-            text: `${snapshot.status.toUpperCase()} · phase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"}`,
+      const fence = operationFenceFor(goalCtx);
+      try {
+        const snapshot = await withGoalMutationFence(fence.live, async () => {
+          requireLiveGoalOperation(fence);
+          const applied = await applyGoalGate(input, goalCtx, fence.live);
+          requireLiveGoalOperation(fence);
+          return applied;
+        });
+        requireLiveGoalOperation(fence);
+        pi.events.emit(DEVELOPER_STATE_CHANGED_EVENT, {
+          source: "goal",
+          reason: input.action,
+          sessionId: sessionId(goalCtx),
+          workspace: goalCtx.cwd,
+        });
+        ctx.ui.setStatus(STATUS_KEY, `goal:${snapshot.phase} · r${snapshot.revision} · ${snapshot.status}`);
+        return {
+          content: [{ type: "text", text: `${snapshot.status.toUpperCase()} · phase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"}` }],
+          details: { status: snapshot.status, phase: snapshot.phase, revision: snapshot.revision, sourceRevision: Number(snapshot.fields.source_revision ?? "0") },
+        };
+      } catch (error) {
+        if (!(error instanceof MissingPrerequisitesError)) throw error;
+        requireLiveGoalOperation(fence);
+        let snapshot = await readGoalSnapshot(goalCtx.cwd, sessionId(goalCtx));
+        requireLiveGoalOperation(fence);
+        // A distinct recoverable result is progress: permit one guided turn before
+        // the existing unchanged-outcome stall protection applies.
+        if (snapshot.status === "active" && snapshot.fields.last_gate !== "needs_action")
+          snapshot = await withGoalMutationFence(fence.live, () =>
+            updateGoalFields(goalCtx.cwd, snapshot.revision, {
+              last_gate: "needs_action",
+              last_reason: error.prerequisites.join("; "),
+            }, sessionId(goalCtx)),
+          );
+        requireLiveGoalOperation(fence);
+        return {
+          content: [{ type: "text", text: `NEEDS_ACTION · ${error.prerequisites.join("; ")}` }],
+          details: {
+            status: "needs_action",
+            requestedAction: input.action,
+            phase: snapshot.phase,
+            revision: snapshot.revision,
+            sourceRevision: Number(snapshot.fields.source_revision ?? "0"),
+            prerequisites: error.prerequisites.map((message) => ({ code: "artifact.missing", message, resolution: "supply inline content or a safe artifact" })),
+            retryable: true,
           },
-        ],
-        details: {
-          status: snapshot.status,
-          phase: snapshot.phase,
-          revision: snapshot.revision,
-          sourceRevision: Number(snapshot.fields.source_revision ?? "0"),
-        },
-      };
+        };
+      }
     },
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    activateLiveSessionCapability(ctx);
+    renewLiveGeneration(ctx);
+    const fence = operationFenceFor(ctx);
     const entries = ctx.sessionManager.getEntries();
     const currentSession = sessionId(ctx);
+    const currentLiveSession = liveSessionId(ctx);
     try {
       const workspace = goalWorkspaceBinding(entries, currentSession);
-      if (workspace) workspaceBindings.set(currentSession, workspace);
+      if (workspace) workspaceBindings.set(currentLiveSession, workspace);
     } catch {
+      if (!fence.live()) return;
       ctx.ui.notify(
         "The bound /goal repository is unavailable or unauthenticated. Restore it or start a new goal with a valid workspace.",
         "warning",
@@ -2348,11 +3126,12 @@ export default function goalExtension(pi: ExtensionAPI): void {
         entry.customType === "goal-expanded-input-diagnostic",
     );
     if (!alreadyReported && detectExpandedGoalDuplicate(entries)) {
-      pi.appendEntry("goal-expanded-input-diagnostic", {
-        detected: true,
-        action:
-          "Use /goal for the canonical runtime path; continuation remains leaf-idempotent.",
-      });
+      if (fence.deliveryAllowed?.())
+        pi.appendEntry("goal-expanded-input-diagnostic", {
+          detected: true,
+          action:
+            "Use /goal for the canonical runtime path; continuation remains leaf-idempotent.",
+        });
       ctx.ui.notify(
         "Detected raw /skill:goal plus expanded input. No content was deleted; use /goal for the hook-enforced path.",
         "warning",
@@ -2361,13 +3140,18 @@ export default function goalExtension(pi: ExtensionAPI): void {
     const goalCtx = contextFor(ctx);
     try {
       const snapshot = await readGoalSnapshot(goalCtx.cwd, sessionId(goalCtx));
+      if (!fence.live()) return;
       if (!goalBelongsToSession(snapshot.fields, sessionId(goalCtx))) {
         ctx.ui.setStatus(STATUS_KEY, undefined);
         return;
       }
+      retainCurrentGoalNativeReceipts(
+        currentLiveSession,
+        goalIdentity(snapshot.fields),
+      );
       if (snapshot.fields.creation_request_id)
         workspaceBindingRequests.set(
-          currentSession,
+          currentLiveSession,
           snapshot.fields.creation_request_id,
         );
       ctx.ui.setStatus(
@@ -2375,14 +3159,24 @@ export default function goalExtension(pi: ExtensionAPI): void {
         `goal:${snapshot.phase} · r${snapshot.revision} · ${snapshot.status}`,
       );
     } catch {
+      if (!fence.live()) return;
       ctx.ui.setStatus(STATUS_KEY, undefined);
     }
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    const goalCtx = contextFor(ctx);
+    let fence: GoalOperationFence;
     try {
+      fence = operationFenceFor(ctx);
+    } catch {
+      return;
+    }
+    const goalCtx = contextFor(ctx);
+    return withGoalMutationFence(fence.live, async () => {
+    try {
+      requireLiveGoalOperation(fence);
       let snapshot = await readGoalSnapshot(goalCtx.cwd, sessionId(goalCtx));
+      requireLiveGoalOperation(fence);
       if (
         snapshot.status !== "active" ||
         !goalBelongsToSession(snapshot.fields, sessionId(goalCtx))
@@ -2405,7 +3199,9 @@ export default function goalExtension(pi: ExtensionAPI): void {
           },
           sessionId(goalCtx),
         );
+      requireLiveGoalOperation(fence);
       const inbox = await readGoalInbox(goalCtx.cwd, sessionId(goalCtx));
+      requireLiveGoalOperation(fence);
       const pending = inbox.items.filter((item) => item.status === "pending");
       const coordination = pending.length
         ? `\n\n[SYSTEM ADDITIVE WORK QUEUE]\nThe following user instructions are additive and must not replace or erase existing work:\n${pending.map((item) => `- ${item.id}: ${item.text}`).join("\n")}\nReconcile every directive into the immutable goal checklist. If it depends on current work, sequence it after prerequisites. If it is genuinely independent, keep one parent orchestrator and use parallel lanes with disjoint ownership. Never start a second completion-loop controller in this session. After creating checklist tasks, call goal_gate(action="accept_directive") with the directive ID, strategy, and task IDs.`
@@ -2416,12 +3212,24 @@ export default function goalExtension(pi: ExtensionAPI): void {
     } catch {
       return;
     }
+    });
   });
 
   pi.on("input", async (event, ctx) => {
+    let fence: GoalOperationFence;
     try {
-      await handleInteractiveInput(event, contextFor(ctx));
+      fence = operationFenceFor(ctx);
+    } catch {
+      return;
+    }
+    try {
+      await withGoalMutationFence(fence.live, async () => {
+        requireLiveGoalOperation(fence);
+        await handleInteractiveInput(event, contextFor(ctx));
+        requireLiveGoalOperation(fence);
+      });
     } catch (error) {
+      if (!fence.live()) return;
       ctx.ui.notify(
         `/goal could not reconcile new input safely: ${String(error)}`,
         "error",
@@ -2429,17 +3237,76 @@ export default function goalExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("tool_call", (event, ctx) =>
-    goalToolCall(event, contextFor(ctx), pending),
-  );
-  pi.on("tool_result", (event, ctx) =>
-    goalToolResult(event, contextFor(ctx), pending),
-  );
-  pi.on("agent_settled", (_event, ctx) =>
-    continueActiveGoal(pi, queue, contextFor(ctx)),
-  );
-  pi.on("session_shutdown", () => {
-    unsubscribeNativeReceipts();
-    liveNativeRunStatus.clear();
+  pi.on("tool_call", async (event, ctx) => {
+    let fence: GoalOperationFence;
+    try {
+      fence = operationFenceFor(ctx);
+    } catch {
+      return;
+    }
+    try {
+      return await withGoalMutationFence(fence.live, async () => {
+        requireLiveGoalOperation(fence);
+        const result = await goalToolCall(event, contextFor(ctx), pending);
+        requireLiveGoalOperation(fence);
+        return result;
+      });
+    } catch (error) {
+      if (!fence.live()) return;
+      throw error;
+    }
+  });
+  pi.on("tool_result", async (event, ctx) => {
+    let fence: GoalOperationFence;
+    try {
+      fence = operationFenceFor(ctx);
+    } catch {
+      return;
+    }
+    try {
+      await withGoalMutationFence(fence.live, async () => {
+        requireLiveGoalOperation(fence);
+        await goalToolResult(event, contextFor(ctx), pending);
+        requireLiveGoalOperation(fence);
+      });
+    } catch (error) {
+      if (!fence.live()) return;
+      throw error;
+    }
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    const generation = liveGenerationFor(ctx);
+    if (!generation) return;
+    const manager = ctx.sessionManager as object;
+    const leaseCurrent = () =>
+      liveGenerations.get(manager) === generation && generation.live;
+    const deliveryAllowed = leaseCurrent;
+    const goalCtx = contextFor(ctx);
+    if (!leaseCurrent()) return;
+    const key = runtimeScopeKey(goalCtx);
+    const queue = queues.get(key) ?? { active: false };
+    queues.set(key, queue);
+    return continueActiveGoal(
+      pi,
+      queue,
+      goalCtx,
+      leaseCurrent,
+      deliveryAllowed,
+    );
+  });
+  pi.on("session_shutdown", (_event, ctx) => {
+    retireLiveSessionCapability(ctx);
+    retireLiveGeneration(ctx);
+    const goalCtx = contextFor(ctx);
+    const currentLiveSession = liveSessionId(goalCtx);
+    const scopePrefix = `${currentLiveSession}\u0000`;
+    for (const key of [...queues.keys()])
+      if (key.startsWith(scopePrefix)) queues.delete(key);
+    for (const key of [...pending.keys()])
+      if (key.startsWith(scopePrefix)) pending.delete(key);
+    workspaceBindings.delete(currentLiveSession);
+    workspaceBindingRequests.delete(currentLiveSession);
+    goalStartQueues.delete(currentLiveSession);
+    liveNativeRunStatus.delete(currentLiveSession);
   });
 }

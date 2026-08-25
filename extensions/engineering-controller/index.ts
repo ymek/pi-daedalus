@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import {
@@ -19,14 +21,16 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
-import { runGoalCommand } from "../goal/index.ts";
-import { repositoryGoalOwner } from "../goal/state.ts";
+import { runGoalCommand, type GoalOperationFence } from "../goal/index.ts";
 import {
   additiveWorkInstruction,
   isExplicitStopInstruction,
 } from "../shared/additive-work.ts";
 import {
   activeGoalForSession,
+  activateLiveSessionCapability,
+  liveSessionIdentity,
+  retireLiveSessionCapability,
   sessionIdentity,
   settledLeaf,
 } from "../shared/continuation.ts";
@@ -120,6 +124,7 @@ type GatePolicy = {
 type StartOptions = {
   forcedMode?: Mode;
   forcedApproval?: ApprovalMode;
+  goalFence?: GoalOperationFence;
 };
 
 const GateActionSchema = StringEnum([
@@ -232,7 +237,17 @@ const GIT_OPTIONS_WITH_VALUE = new Set([
   "--work-tree",
   "--namespace",
 ]);
-const RUNTIME_PATH_PREFIXES = [".pi/goal/", ".pi/subagents/", ".pi/runs/"];
+const RUNTIME_PATH_PREFIXES = [
+  ".pi/goal/",
+  ".pi/developer/",
+  ".pi/subagents/",
+  ".pi/runs/",
+];
+const GIT_FINGERPRINT_MAX_BUFFER = 64 * 1024 * 1024;
+
+function runtimePath(relative: string): boolean {
+  return RUNTIME_PATH_PREFIXES.some((prefix) => relative.startsWith(prefix));
+}
 
 function defaultWriterLanes(mode: Mode): number {
   if (mode === "audit") return 0;
@@ -295,7 +310,7 @@ function freshState(
 function requiredGateChecks(state: ControllerState): Array<[boolean, string]> {
   const policy = gatePolicy(state);
   return [
-    [state.planApproved || state.approvalMode === "read-only", "approved plan"],
+    [state.planApproved || state.approvalMode === "read-only", "completed plan"],
     [
       !policy.implementation || state.implementationComplete,
       "implementation complete",
@@ -334,8 +349,8 @@ function stageInstruction(state: ControllerState): string {
   const policy = gatePolicy(state);
   const first = missingGates(state)[0];
   switch (first) {
-    case "approved plan":
-      return 'Finish repository inspection and the typed task contract, then call engineering_gate(action="plan_ready"). Do not mutate source before approval.';
+    case "completed plan":
+      return 'Finish repository inspection and the typed task contract, then call engineering_gate(action="plan_ready") before recording implementation-complete evidence.';
     case "implementation complete":
       return "Implement in the shared workspace by default. Use a worktree only for disjoint parallel writers, explicit user request, or recorded risk isolation. Then call implementation_complete with evidence.";
     case "fresh lane acceptance":
@@ -625,18 +640,16 @@ function hasUserDirtyState(cwd: string): boolean {
   try {
     const status = execFileSync(
       "git",
-      ["status", "--porcelain", "--untracked-files=all"],
+      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
       { cwd, encoding: "utf8" },
     );
-    return status.split(/\r?\n/).some((line) => {
-      if (!line) return false;
-      const changedPath = line.slice(3).split(" -> ").at(-1) ?? "";
-      return !RUNTIME_PATH_PREFIXES.some((prefix) =>
-        changedPath.startsWith(prefix),
-      );
+    return status.split("\0").some((record) => {
+      if (!record) return false;
+      return !runtimePath(record.slice(3));
     });
   } catch {
-    return false;
+    // Unknown checkout state must not open parallel swarm writers.
+    return true;
   }
 }
 
@@ -659,34 +672,68 @@ export function sourceFingerprint(cwd: string): string | undefined {
     const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
       cwd,
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    const hash = createHash("sha256");
-    hash.update(execFileSync("git", ["rev-parse", "HEAD"], { cwd: root }));
-    hash.update(
-      execFileSync("git", ["diff", "--binary", "HEAD", "--"], { cwd: root }),
-    );
-    const untracked = execFileSync(
+    const current = execFileSync(
       "git",
-      ["ls-files", "--others", "--exclude-standard", "-z"],
-      { cwd: root, encoding: "utf8" },
-    )
-      .split("\0")
-      .filter(Boolean)
-      .filter(
-        (relative) =>
-          !RUNTIME_PATH_PREFIXES.some((prefix) => relative.startsWith(prefix)),
-      )
-      .sort((left, right) => left.localeCompare(right));
-    for (const relative of untracked) {
-      const file = join(root, relative);
-      const metadata = statSync(file);
+      ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+      { cwd: root, encoding: "utf8", maxBuffer: GIT_FINGERPRINT_MAX_BUFFER },
+    );
+    const stagedDeletions = execFileSync(
+      "git",
+      ["diff", "--cached", "--name-only", "--diff-filter=D", "-z", "--", "."],
+      { cwd: root, encoding: "utf8", maxBuffer: GIT_FINGERPRINT_MAX_BUFFER },
+    );
+    const paths = [...new Set(`${current}${stagedDeletions}`.split("\0").filter(Boolean)
+      .filter((relative) => !runtimePath(relative)))].sort((left, right) =>
+      left.localeCompare(right),
+    );
+    const hash = createHash("sha256");
+    for (const relative of paths) {
+      const path = join(root, relative);
       hash.update(relative);
-      hash.update(`${metadata.mode}:${metadata.size}`);
-      if (metadata.isFile()) hashFileInto(hash, file);
+      try {
+        const metadata = lstatSync(path);
+        hash.update(`${metadata.mode}:${metadata.size}`);
+        if (metadata.isSymbolicLink()) hash.update(readlinkSync(path));
+        else if (metadata.isFile()) hashFileInto(hash, path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          hash.update("missing");
+          continue;
+        }
+        throw error;
+      }
     }
     return hash.digest("hex");
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (!/not a git repository/i.test(String(error))) return undefined;
+    try {
+      const root = resolve(cwd);
+      const hash = createHash("sha256");
+      const walk = (directory: string, prefix = ""): void => {
+        for (const entry of readdirSync(directory, { withFileTypes: true }).sort(
+          (left, right) => left.name.localeCompare(right.name),
+        )) {
+          if (!prefix && [".git", "node_modules"].includes(entry.name)) continue;
+          const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+          if (runtimePath(relative)) continue;
+          const path = join(directory, entry.name);
+          const metadata = lstatSync(path);
+          if (metadata.isDirectory()) walk(path, relative);
+          else {
+            hash.update(relative);
+            hash.update(`${metadata.mode}:${metadata.size}`);
+            if (metadata.isSymbolicLink()) hash.update(readlinkSync(path));
+            else if (metadata.isFile()) hashFileInto(hash, path);
+          }
+        }
+      };
+      walk(root);
+      return hash.digest("hex");
+    } catch {
+      return undefined;
+    }
   }
 }
 
@@ -708,15 +755,22 @@ function isControllerState(value: unknown): value is ControllerState {
 
 class ControllerRuntime {
   private state?: ControllerState;
+  private disposed = false;
   private readonly pendingFingerprints = new Map<
     string,
     { before?: string; conservativeMutation: boolean }
   >();
   private readonly pi: ExtensionAPI;
-  private autoApproval = false;
+  private readonly sessionDeliveryCurrent: () => boolean;
 
-  constructor(pi: ExtensionAPI) {
+  constructor(pi: ExtensionAPI, sessionDeliveryCurrent: () => boolean) {
     this.pi = pi;
+    this.sessionDeliveryCurrent = sessionDeliveryCurrent;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.pendingFingerprints.clear();
   }
 
   async start(
@@ -750,21 +804,13 @@ class ControllerRuntime {
         );
         return;
       }
-      await runGoalCommand(this.pi, parsed.task, ctx);
+      await runGoalCommand(this.pi, parsed.task, ctx, options.goalFence);
       return;
     }
     const currentSession = sessionIdentity(ctx);
     if (activeGoalForSession(ctx.cwd, currentSession)) {
       ctx.ui.notify(
         "An active /goal owns the completion loop. Pause, clear, or finish it before starting a separate engineering controller task.",
-        "warning",
-      );
-      return;
-    }
-    const repositoryOwner = await repositoryGoalOwner(ctx.cwd);
-    if (repositoryOwner && repositoryOwner.session !== currentSession) {
-      ctx.ui.notify(
-        "Another Pi session's active /goal owns this repository. Pause or finish it before starting a controller here.",
         "warning",
       );
       return;
@@ -807,6 +853,7 @@ class ControllerRuntime {
     this.state.sourceFingerprint = sourceFingerprint(ctx.cwd);
     this.persist();
     this.refreshUi(ctx);
+    if (!this.sessionDeliveryCurrent()) return;
     this.pi.setSessionName(`Engineer: ${parsed.task.slice(0, 64)}`);
     const kickoff = `Execute this controlled engineering task through the elite-engineering-harness:\n\n${parsed.task}\n\n${controllerContext(this.state)}`;
     this.pi.sendUserMessage(
@@ -895,6 +942,7 @@ class ControllerRuntime {
     this.state.phase = "resumed";
     this.state.blocker = undefined;
     this.state.approvalReason = undefined;
+    this.renewContinuationBudget();
     this.state.evidence.push(
       this.evidence("resume", { summary: resolution.trim() }),
     );
@@ -907,7 +955,6 @@ class ControllerRuntime {
     entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
     ctx: ExtensionContext,
   ): void {
-    this.autoApproval = readRuntimePreferences().approvalMode === "auto";
     this.state = undefined;
     this.pendingFingerprints.clear();
     for (const entry of entries) {
@@ -916,14 +963,56 @@ class ControllerRuntime {
         entry.customType === ENTRY_TYPE &&
         isControllerState(entry.data)
       )
-        this.state = entry.data;
+        this.state = structuredClone(entry.data);
     }
     if (this.state) {
+      let migrated = false;
       this.state.expectedWriterLanes ??= defaultWriterLanes(this.state.mode);
       this.state.queuedTasks ??= [];
       this.state.lastProgressEvidenceCount ??= this.state.evidence.length;
       this.state.lastProgressPhase ??= this.state.phase;
-      this.state.sourceFingerprint ??= sourceFingerprint(ctx.cwd);
+      if (this.state.sourceFingerprint === undefined) {
+        const completedWithoutSourceProof = this.state.status === "pass";
+        this.invalidateSource(
+          "Restored controller state had no source fingerprint; prior proof was invalidated before establishing current bytes.",
+        );
+        this.state.sourceFingerprint = sourceFingerprint(ctx.cwd);
+        if (completedWithoutSourceProof) {
+          this.state.status = "blocked";
+          this.state.phase = "source-proof-attention-required";
+          this.state.blocker =
+            "Legacy PASS had no source fingerprint. Resume and re-run implementation, validation, and double-check proof against current bytes.";
+          this.state.terminalSummary = undefined;
+        }
+        migrated = true;
+      }
+      if (this.state.status === "failed_budget") {
+        this.state.status = "blocked";
+        this.state.phase = "budget-attention-required";
+        this.state.blocker =
+          "A legacy continuation budget was exhausted. Review current progress, then use /engineering-resume with concrete resolution evidence.";
+        migrated = true;
+      }
+      if (
+        this.state.status === "requires_approval" &&
+        this.state.approvalReason === "plan"
+      ) {
+        this.state.planApproved = true;
+        this.state.status = "running";
+        this.state.phase = gatePolicy(this.state).implementation
+          ? "implementation"
+          : "acceptance";
+        this.state.approvalReason = undefined;
+        this.state.blocker = undefined;
+        this.state.terminalSummary = undefined;
+        this.state.stalledCycles = 0;
+        this.state.queuedTasks = this.state.queuedTasks.map((task) =>
+          task.status === "pending" ? { ...task, status: "planned" } : task,
+        );
+        this.renewContinuationBudget();
+        migrated = true;
+      }
+      if (migrated) this.persist();
     }
     this.refreshUi(ctx);
   }
@@ -932,7 +1021,7 @@ class ControllerRuntime {
     const additions: string[] = [];
     if (this.state?.status === "running")
       additions.push(controllerContext(this.state));
-    if (this.autoApproval)
+    if (readRuntimePreferences().approvalMode === "auto")
       additions.push(
         "[SYSTEM PLAN AUTO-APPROVAL]\nPlan auto-approval is ON. Plans may proceed without a confirmation pause. Tool, audit/read-only, Git, external-effect, and destructive-operation safety boundaries are unchanged.",
       );
@@ -951,26 +1040,26 @@ class ControllerRuntime {
       return;
     }
     if (action !== "status" && action) {
-      this.autoApproval = action === "on";
       updateRuntimePreferences({
-        approvalMode: this.autoApproval ? "auto" : "manual",
+        approvalMode: action === "on" ? "auto" : "manual",
       });
     }
     this.refreshUi(ctx);
+    const autoApproval = readRuntimePreferences().approvalMode === "auto";
     ctx.ui.notify(
-      `Plan auto-approval is ${this.autoApproval ? "AUTO" : "MANUAL"}.`,
+      `Plan auto-approval is ${autoApproval ? "AUTO" : "MANUAL"}. Completed plans proceed automatically in either compatibility mode.`,
       "info",
     );
   }
 
   toggleApprovalMode(ctx: ExtensionContext): void {
-    this.autoApproval = !this.autoApproval;
+    const autoApproval = readRuntimePreferences().approvalMode !== "auto";
     updateRuntimePreferences({
-      approvalMode: this.autoApproval ? "auto" : "manual",
+      approvalMode: autoApproval ? "auto" : "manual",
     });
     this.refreshUi(ctx);
     ctx.ui.notify(
-      `Plan auto-approval switched to ${this.autoApproval ? "AUTO" : "MANUAL"}.`,
+      `Plan auto-approval preference switched to ${autoApproval ? "AUTO" : "MANUAL"}. Completed plans always proceed automatically.`,
       "info",
     );
   }
@@ -1040,10 +1129,6 @@ class ControllerRuntime {
 
   onToolCall(event: ToolCallEvent, ctx: ExtensionContext) {
     if (!this.state || this.state.status !== "running") return;
-    if (event.toolName === "subagent") {
-      const input = event.input as Record<string, unknown>;
-      if (input.action === undefined) input.async = false;
-    }
     const command =
       event.toolName === "bash"
         ? (event.input as { command?: string }).command
@@ -1108,15 +1193,13 @@ class ControllerRuntime {
     const elapsed = Date.now() - this.state.startedAt;
     if (
       this.state.cycle >= this.state.maxCycles ||
-      elapsed >= this.state.maxDurationMs ||
-      this.state.stalledCycles >= 1
+      elapsed >= this.state.maxDurationMs
     ) {
-      this.state.status = "failed_budget";
-      this.state.phase = "budget-exhausted";
+      this.state.status = "blocked";
+      this.state.phase = "budget-attention-required";
+      this.state.blocker = "The bounded continuation budget was exhausted; resume with current progress evidence.";
       this.state.terminalSummary =
-        this.state.stalledCycles >= 1
-          ? "Stopped after one settled cycle without measurable progress."
-          : "Cycle/time budget exhausted before PASS.";
+        "Cycle/time budget exhausted before PASS; the task remains resumable.";
       this.persist();
       this.refreshUi(ctx);
       return;
@@ -1124,15 +1207,29 @@ class ControllerRuntime {
 
     this.persist();
     this.refreshUi(ctx);
+    if (this.state.stalledCycles > 0) {
+      ctx.ui.notify(
+        "Engineering continuation paused after a settled turn without measurable progress. Record new evidence or provide input to resume; the task remains running.",
+        "warning",
+      );
+      return;
+    }
     if (activeGoalForSession(ctx.cwd, sessionIdentity(ctx))) return;
     try {
-      this.queueControllerTurn();
+      if (!this.queueControllerTurn())
+        ctx.ui.notify(
+          "Engineering continuation remains pending for this session and will resume on its next foreground turn.",
+          "info",
+        );
     } catch (error) {
-      this.state.status = "blocked";
-      this.state.phase = "continuation-failed";
-      this.state.blocker = `Pi could not queue the next controlled turn: ${String(error)}`;
+      this.state.blocker = undefined;
+      this.state.terminalSummary = undefined;
       this.persist();
       this.refreshUi(ctx);
+      ctx.ui.notify(
+        `Pi could not queue the next controlled turn; continuation remains pending and will retry on the task's next foreground turn: ${String(error)}`,
+        "warning",
+      );
     }
   }
 
@@ -1146,7 +1243,7 @@ class ControllerRuntime {
       this.state.unresolvedCritical = input.unresolvedCritical;
 
     const actions = {
-      plan_ready: () => this.planReady(input, ctx),
+      plan_ready: () => this.planReady(input),
       task_complete: () => this.taskComplete(input, ctx),
       implementation_complete: () => this.implementationComplete(input, ctx),
       lane_acceptance_passed: () => this.laneAcceptance(input, ctx),
@@ -1164,6 +1261,7 @@ class ControllerRuntime {
   }
 
   persistAndRefresh(ctx: ExtensionContext): void {
+    if (this.disposed) return;
     this.persist();
     this.refreshUi(ctx);
   }
@@ -1179,44 +1277,27 @@ class ControllerRuntime {
       return "Controlled tasks block irreversible/external commands. Obtain explicit authority outside the automatic loop.";
     }
     const sourceTool = mutationToolCall(event) || command !== undefined;
-    const mutationLocked =
-      !this.state.planApproved || this.state.approvalMode === "read-only";
     if (
       !sourceTool ||
-      !mutationLocked ||
+      this.state.approvalMode !== "read-only" ||
       (command && isInspectionCommand(command))
     )
       return undefined;
-    return this.state.approvalMode === "read-only"
-      ? "Read-only mode permits only recognized Bash inspection commands."
-      : "The plan is not approved; Bash is limited to recognized inspection commands.";
+    return "Read-only mode permits only recognized Bash inspection commands.";
   }
 
-  private async planReady(
-    input: GateInput,
-    ctx: ExtensionContext,
-  ): Promise<void> {
+  private planReady(input: GateInput): void {
     if (!this.state) return;
     this.recordEvidence("plan", input);
-    this.state.phase = "plan-approval";
-    let approved = this.state.approvalMode === "read-only" || this.autoApproval;
-    if (!approved && ctx.hasUI)
-      approved = await ctx.ui.confirm(
-        "Approve engineering plan?",
-        input.summary,
-      );
-    if (approved) {
-      this.state.planApproved = true;
-      this.state.queuedTasks = this.state.queuedTasks.map((task) =>
-        task.status === "pending" ? { ...task, status: "planned" } : task,
-      );
-      this.state.phase = gatePolicy(this.state).implementation
-        ? "implementation"
-        : "acceptance";
-      return;
-    }
-    this.state.status = "requires_approval";
-    this.state.approvalReason = "plan";
+    this.state.planApproved = true;
+    this.state.status = "running";
+    this.state.approvalReason = undefined;
+    this.state.queuedTasks = this.state.queuedTasks.map((task) =>
+      task.status === "pending" ? { ...task, status: "planned" } : task,
+    );
+    this.state.phase = gatePolicy(this.state).implementation
+      ? "implementation"
+      : "acceptance";
   }
 
   private taskComplete(input: GateInput, ctx: ExtensionContext): void {
@@ -1225,10 +1306,11 @@ class ControllerRuntime {
       throw new Error("task_complete requires additive task IDs.");
     if (!input.evidence?.length)
       throw new Error("task_complete requires concrete completion evidence.");
-    this.refreshSourceRevision(
+    this.recordMutationBoundary(
       ctx.cwd,
       "Additive task completion observed a repository source change.",
       Boolean(input.sourceChanged),
+      "Task completion",
     );
     const requested = new Set(input.taskIds);
     for (const id of requested) {
@@ -1236,7 +1318,7 @@ class ControllerRuntime {
       if (!task) throw new Error(`Unknown additive task: ${id}.`);
       if (task.status === "pending")
         throw new Error(
-          `Additive task ${id} must be included in an approved plan.`,
+          `Additive task ${id} must be included in a completed plan.`,
         );
     }
     this.state.queuedTasks = this.state.queuedTasks.map((task) =>
@@ -1254,11 +1336,12 @@ class ControllerRuntime {
     if (!policy.implementation)
       throw new Error("Implementation is not required for this mode.");
     if (!this.state.planApproved)
-      throw new Error("Implementation cannot complete before plan approval.");
-    this.refreshSourceRevision(
+      throw new Error("Implementation cannot complete before the plan is recorded.");
+    this.recordMutationBoundary(
       ctx.cwd,
       "Implementation changed repository source.",
       input.sourceChanged === true,
+      "Implementation completion",
     );
     this.state.implementationComplete = true;
     this.state.phase = policy.laneAcceptance
@@ -1269,10 +1352,10 @@ class ControllerRuntime {
 
   private laneAcceptance(input: GateInput, ctx: ExtensionContext): void {
     if (!this.state) return;
-    this.refreshSourceRevision(
+    this.requireFreshSourceProof(
       ctx.cwd,
       "Acceptance observed a repository source change.",
-      false,
+      "Lane acceptance",
     );
     const policy = gatePolicy(this.state);
     if (!policy.laneAcceptance)
@@ -1325,10 +1408,11 @@ class ControllerRuntime {
 
   private integrationComplete(input: GateInput, ctx: ExtensionContext): void {
     if (!this.state) return;
-    this.refreshSourceRevision(
+    this.recordMutationBoundary(
       ctx.cwd,
       "Integration changed repository source.",
       input.sourceChanged === true,
+      "Integration completion",
     );
     const policy = gatePolicy(this.state);
     if (!policy.integration)
@@ -1342,10 +1426,10 @@ class ControllerRuntime {
 
   private aggregateValidation(input: GateInput, ctx: ExtensionContext): void {
     if (!this.state) return;
-    this.refreshSourceRevision(
+    this.requireFreshSourceProof(
       ctx.cwd,
       "Validation observed a repository source change.",
-      false,
+      "Aggregate validation",
     );
     const policy = gatePolicy(this.state);
     if (!policy.aggregateValidation)
@@ -1371,10 +1455,10 @@ class ControllerRuntime {
 
   private watchdogPassed(input: GateInput, ctx: ExtensionContext): void {
     if (!this.state) return;
-    this.refreshSourceRevision(
+    this.requireFreshSourceProof(
       ctx.cwd,
       "Watchdog observed a repository source change.",
-      false,
+      "Watchdog",
     );
     const policy = gatePolicy(this.state);
     if (!policy.watchdog)
@@ -1394,10 +1478,10 @@ class ControllerRuntime {
 
   private doubleCheckPassed(input: GateInput, ctx: ExtensionContext): void {
     if (!this.state) return;
-    this.refreshSourceRevision(
+    this.requireFreshSourceProof(
       ctx.cwd,
       "Double-check observed a repository source change.",
-      false,
+      "Double-check",
     );
     const policy = gatePolicy(this.state);
     if (policy.watchdog && !this.state.watchdogPassed)
@@ -1467,10 +1551,10 @@ class ControllerRuntime {
       throw new Error(
         `PASS rejected. Additive tasks are not proven: ${unprovenTasks.map((task) => task.id).join(", ")}`,
       );
-    this.refreshSourceRevision(
+    this.requireFreshSourceProof(
       ctx.cwd,
       "Final PASS check observed a repository source change.",
-      false,
+      "PASS",
     );
     const missing = missingGates(this.state);
     if (missing.length)
@@ -1504,40 +1588,101 @@ class ControllerRuntime {
     cwd: string,
     reason: string,
     reportedChange: boolean,
-  ): void {
-    if (!this.state) return;
+  ): "current" | "changed" | "unavailable" {
+    if (!this.state) return "unavailable";
     const fingerprint = sourceFingerprint(cwd);
+    if (fingerprint === undefined) {
+      if (reportedChange) this.invalidateSource(reason);
+      return "unavailable";
+    }
     const changed =
-      fingerprint !== undefined &&
-      this.state.sourceFingerprint !== undefined &&
+      this.state.sourceFingerprint === undefined ||
       fingerprint !== this.state.sourceFingerprint;
-    if (changed || (reportedChange && fingerprint === undefined))
+    if (changed)
       this.invalidateSource(reason);
-    if (fingerprint !== undefined) this.state.sourceFingerprint = fingerprint;
+    this.state.sourceFingerprint = fingerprint;
+    return changed ? "changed" : "current";
+  }
+
+  private recordMutationBoundary(
+    cwd: string,
+    reason: string,
+    reportedChange: boolean,
+    gate: string,
+  ): void {
+    const freshness = this.refreshSourceRevision(cwd, reason, reportedChange);
+    if (freshness === "unavailable")
+      throw new Error(
+        `${gate} rejected: source fingerprint unavailable; restore readable repository bytes and retry.`,
+      );
+    if (freshness === "changed" && !reportedChange)
+      throw new Error(
+        `${gate} rejected: repository bytes changed outside the reported mutation boundary; prior evidence was invalidated. Reinspect the current bytes and retry with sourceChanged=true when appropriate.`,
+      );
+  }
+
+  private requireFreshSourceProof(
+    cwd: string,
+    reason: string,
+    gate: string,
+  ): void {
+    const freshness = this.refreshSourceRevision(cwd, reason, false);
+    if (freshness === "unavailable")
+      throw new Error(
+        `${gate} rejected: source fingerprint unavailable; restore readable repository bytes and rerun the proof.`,
+      );
+    if (freshness === "changed")
+      throw new Error(
+        `${gate} rejected: repository bytes changed; prior evidence was invalidated. Reestablish the required implementation and proof gates against the current bytes.`,
+      );
   }
 
   private invalidateSource(reason: string): void {
     if (!this.state) return;
     const preserveAcceptedLanes = this.state.phase === "integration";
+    const policy = gatePolicy(this.state);
     this.state.sourceRevision += 1;
     this.state.validatedRevision = -1;
+    this.state.implementationComplete = preserveAcceptedLanes;
     if (!preserveAcceptedLanes) this.state.laneAcceptancePassed = false;
     this.state.integrationComplete = false;
     this.state.aggregateValidationPassed = false;
     this.state.watchdogPassed = false;
     this.state.doubleCheckPassed = false;
+    this.state.queuedTasks = this.state.queuedTasks.map((task) =>
+      task.status === "proven" ? { ...task, status: "planned" } : task,
+    );
     if (preserveAcceptedLanes) this.state.phase = "integration";
-    else
-      this.state.phase = this.state.planApproved
-        ? "implementation"
-        : "planning";
+    else if (!this.state.planApproved) this.state.phase = "planning";
+    else if (policy.implementation) this.state.phase = "implementation";
+    else if (policy.laneAcceptance) this.state.phase = "acceptance";
+    else if (policy.aggregateValidation)
+      this.state.phase = "aggregate-validation";
+    else this.state.phase = "double-check";
     this.state.evidence.push(
       this.evidence("source_change", { summary: reason }),
     );
   }
 
-  private queueControllerTurn(): void {
+  private renewContinuationBudget(): void {
     if (!this.state) return;
+    this.state.cycle = 0;
+    this.state.startedAt = Date.now();
+    this.state.stalledCycles = 0;
+    this.state.lastSettledLeaf = undefined;
+    this.state.lastProgressRevision = this.state.sourceRevision;
+    this.state.lastProgressEvidenceCount = this.state.evidence.length;
+    this.state.lastProgressPhase = this.state.phase;
+    this.state.terminalSummary = undefined;
+  }
+
+  private queueControllerTurn(): boolean {
+    if (
+      this.disposed ||
+      !this.state ||
+      !this.sessionDeliveryCurrent()
+    )
+      return false;
     this.pi.sendMessage(
       {
         customType: "engineering-controller",
@@ -1547,14 +1692,22 @@ class ControllerRuntime {
       },
       { deliverAs: "followUp", triggerTurn: true },
     );
+    return true;
   }
 
   private persist(): void {
-    if (this.state) this.pi.appendEntry(ENTRY_TYPE, this.state);
+    if (
+      !this.disposed &&
+      this.state &&
+      this.sessionDeliveryCurrent()
+    )
+      this.pi.appendEntry(ENTRY_TYPE, this.state);
   }
 
   private refreshUi(ctx: ExtensionContext): void {
-    const approval = `approval:${this.autoApproval ? "AUTO" : "MANUAL"}`;
+    if (this.disposed) return;
+    const approval =
+      `approval:${readRuntimePreferences().approvalMode === "auto" ? "AUTO" : "MANUAL"}`;
     if (!this.state) {
       ctx.ui.setStatus(STATUS_KEY, approval);
       return;
@@ -1569,17 +1722,117 @@ class ControllerRuntime {
 }
 
 export default function engineeringController(pi: ExtensionAPI): void {
-  const runtime = new ControllerRuntime(pi);
+  type LiveLease = Readonly<{
+    identity: string;
+    generation: number;
+    live: true;
+  }>;
+  type LiveTombstone = Readonly<{
+    identity: string;
+    generation: number;
+    live: false;
+  }>;
+  type LiveRecord = LiveLease | LiveTombstone;
+
+  const runtimes = new Map<string, ControllerRuntime>();
+  const managerRecords = new WeakMap<object, LiveRecord>();
+  const registeredLeases = new Map<string, LiveLease>();
+  let nextGeneration = 0;
   const scoped = <T extends ExtensionContext>(ctx: T): T =>
     contextAtPreferredWorkspace(ctx);
+  const liveLeaseFor = (
+    ctx: ExtensionContext,
+    renew = false,
+  ): LiveLease | undefined => {
+    const manager = ctx.sessionManager as object;
+    const current = managerRecords.get(manager);
+    if (current?.live) return current;
+    if (current && !renew) return undefined;
+    const lease = Object.freeze({
+      identity: liveSessionIdentity(ctx),
+      generation: ++nextGeneration,
+      live: true as const,
+    });
+    managerRecords.set(manager, lease);
+    registeredLeases.set(lease.identity, lease);
+    return lease;
+  };
+  const leaseCurrent = (lease: LiveLease): boolean =>
+    registeredLeases.get(lease.identity) === lease;
+  const sessionDeliveryCurrent = (lease: LiveLease): boolean => leaseCurrent(lease);
+  const goalFenceFor = (ctx: ExtensionContext): GoalOperationFence => {
+    const lease = liveLeaseFor(ctx);
+    if (!lease) throw new Error("Controller session is no longer live.");
+    return {
+      live: () => leaseCurrent(lease),
+      // Pi binds this ExtensionAPI action to the session's own runner.
+      deliveryAllowed: () => leaseCurrent(lease),
+    };
+  };
+  const scopeIdentity = (ctx: ExtensionContext, lease: LiveLease) => {
+    const session = lease.identity;
+    let workspace = resolve(ctx.cwd);
+    try {
+      workspace = realpathSync(workspace);
+    } catch {
+      // A not-yet-created workspace is still deterministically scoped by its
+      // absolute path until it can be canonicalized.
+    }
+    return { session, key: `${session}\0${workspace}` };
+  };
+  const runtimeFor = (
+    ctx: ExtensionContext,
+  ): ControllerRuntime | undefined => {
+    const normalized = scoped(ctx);
+    const lease = liveLeaseFor(normalized);
+    if (!lease) return undefined;
+    const { key } = scopeIdentity(normalized, lease);
+    let runtime = runtimes.get(key);
+    if (!runtime) {
+      runtime = new ControllerRuntime(pi, () => sessionDeliveryCurrent(lease));
+      runtimes.set(key, runtime);
+    }
+    return runtime;
+  };
+  const forgetSession = (ctx: ExtensionContext): void => {
+    const normalized = scoped(ctx);
+    retireLiveSessionCapability(normalized);
+    const manager = normalized.sessionManager as object;
+    const current = managerRecords.get(manager);
+    const session = current?.identity ?? liveSessionIdentity(normalized);
+    if (current?.live) {
+      registeredLeases.delete(current.identity);
+    }
+    managerRecords.set(
+      manager,
+      Object.freeze({
+        identity: session,
+        generation: current?.generation ?? ++nextGeneration,
+        live: false as const,
+      }),
+    );
+    for (const [key, runtime] of runtimes)
+      if (key.startsWith(`${session}\0`)) {
+        runtime.dispose();
+        runtimes.delete(key);
+      }
+  };
 
   pi.registerCommand("engineer", {
     description:
       "Run the canonical /goal loop by default; an explicit --mode flag selects an advanced bounded controller mode",
-    handler: (args, ctx) =>
-      args.trimStart().startsWith("--")
-        ? Promise.resolve(runtime.start(args, scoped(ctx)))
-        : runGoalCommand(pi, args, scoped(ctx)),
+    handler: (args, ctx) => {
+      const normalized = scoped(ctx);
+      const runtime = runtimeFor(normalized);
+      if (!runtime) return Promise.resolve();
+      return args.trimStart().startsWith("--")
+        ? Promise.resolve(
+            runtime.start(args, normalized, {
+              goalFence: goalFenceFor(normalized),
+            }),
+          )
+        : runGoalCommand(pi, args, normalized, goalFenceFor(normalized));
+    },
   });
   for (const mode of [
     "team",
@@ -1591,57 +1844,76 @@ export default function engineeringController(pi: ExtensionAPI): void {
   ] as const) {
     pi.registerCommand(`engineer-${mode}`, {
       description: `Start runtime-enforced ${mode} engineering mode`,
-      handler: (args, ctx) =>
-        Promise.resolve(
-          runtime.start(args, scoped(ctx), {
+      handler: (args, ctx) => {
+        const normalized = scoped(ctx);
+        return Promise.resolve(
+          runtimeFor(normalized)?.start(args, normalized, {
             forcedMode: mode,
             forcedApproval: mode === "audit" ? "read-only" : undefined,
+            goalFence: goalFenceFor(normalized),
           }),
-        ),
+        );
+      },
     });
   }
   pi.registerCommand("team-software", {
     description:
       "Start the runtime-enforced single-writer software team workflow",
-    handler: (args, ctx) =>
-      Promise.resolve(runtime.start(args, scoped(ctx), { forcedMode: "team" })),
+    handler: (args, ctx) => {
+      const normalized = scoped(ctx);
+      return Promise.resolve(
+        runtimeFor(normalized)?.start(args, normalized, {
+          forcedMode: "team",
+        }),
+      );
+    },
   });
   pi.registerCommand("audit-software", {
     description: "Start a runtime-enforced read-only software audit",
-    handler: (args, ctx) =>
-      Promise.resolve(
-        runtime.start(args, scoped(ctx), {
+    handler: (args, ctx) => {
+      const normalized = scoped(ctx);
+      return Promise.resolve(
+        runtimeFor(normalized)?.start(args, normalized, {
           forcedMode: "audit",
           forcedApproval: "read-only",
         }),
-      ),
+      );
+    },
   });
   pi.registerCommand("engineering-status", {
     description: "Show controller state and missing mode-required gates",
-    handler: (_args, ctx) => Promise.resolve(runtime.showStatus(scoped(ctx))),
+    handler: (_args, ctx) =>
+      Promise.resolve(runtimeFor(ctx)?.showStatus(scoped(ctx))),
   });
   pi.registerCommand("engineering-abort", {
     description: "Explicitly abort an active or waiting controlled task",
-    handler: (args, ctx) => runtime.abort(args, scoped(ctx)),
+    handler: (args, ctx) =>
+      runtimeFor(ctx)?.abort(args, scoped(ctx)) ?? Promise.resolve(),
   });
   pi.registerCommand("engineering-approve-plan", {
     description:
       "Approve the controller plan currently awaiting operator approval",
-    handler: (_args, ctx) => Promise.resolve(runtime.approvePlan(scoped(ctx))),
+    handler: (_args, ctx) => {
+      const normalized = scoped(ctx);
+      return Promise.resolve(runtimeFor(normalized)?.approvePlan(normalized));
+    },
   });
   pi.registerCommand("engineering-resume", {
     description: "Resume a blocked task with concrete resolution evidence",
-    handler: (args, ctx) => Promise.resolve(runtime.resume(args, scoped(ctx))),
+    handler: (args, ctx) => {
+      const normalized = scoped(ctx);
+      return Promise.resolve(runtimeFor(normalized)?.resume(args, normalized));
+    },
   });
   pi.registerCommand("approval-mode", {
     description: "Set or inspect system plan auto-approval: on, off, or status",
     handler: (args, ctx) =>
-      Promise.resolve(runtime.setApprovalMode(args, scoped(ctx))),
+      Promise.resolve(runtimeFor(ctx)?.setApprovalMode(args, scoped(ctx))),
   });
   pi.registerShortcut("alt+shift+tab", {
     description: "Toggle system plan auto-approval",
     handler: (ctx) =>
-      Promise.resolve(runtime.toggleApprovalMode(scoped(ctx))),
+      Promise.resolve(runtimeFor(ctx)?.toggleApprovalMode(scoped(ctx))),
   });
 
   pi.registerTool({
@@ -1657,6 +1929,8 @@ export default function engineeringController(pi: ExtensionAPI): void {
     ],
     parameters: GateInputSchema,
     async execute(_id, input, _signal, _onUpdate, ctx) {
+      const runtime = runtimeFor(ctx);
+      if (!runtime) throw new Error("Controller session is no longer live.");
       try {
         const state = await runtime.applyGate(input, scoped(ctx));
         return {
@@ -1674,17 +1948,26 @@ export default function engineeringController(pi: ExtensionAPI): void {
     },
   });
 
-  pi.on("session_start", (_event, ctx) =>
-    runtime.restore(ctx.sessionManager.getEntries(), scoped(ctx)),
-  );
-  pi.on("before_agent_start", (event) => {
-    const systemPrompt = runtime.beforeAgentStart(event.systemPrompt);
+  pi.on("session_start", (_event, ctx) => {
+    activateLiveSessionCapability(ctx);
+    liveLeaseFor(ctx, true);
+    runtimeFor(ctx)?.restore(ctx.sessionManager.getEntries(), scoped(ctx));
+  });
+  pi.on("before_agent_start", (event, ctx) => {
+    const systemPrompt = runtimeFor(ctx)?.beforeAgentStart(event.systemPrompt);
     return systemPrompt ? { systemPrompt } : undefined;
   });
-  pi.on("input", (event, ctx) => runtime.onInput(event, scoped(ctx)));
-  pi.on("tool_call", (event, ctx) => runtime.onToolCall(event, scoped(ctx)));
-  pi.on("tool_result", (event, ctx) =>
-    runtime.onToolResult(event, scoped(ctx)),
+  pi.on("input", (event, ctx) =>
+    runtimeFor(ctx)?.onInput(event, scoped(ctx)),
   );
-  pi.on("agent_settled", (_event, ctx) => runtime.onSettled(scoped(ctx)));
+  pi.on("tool_call", (event, ctx) =>
+    runtimeFor(ctx)?.onToolCall(event, scoped(ctx)),
+  );
+  pi.on("tool_result", (event, ctx) =>
+    runtimeFor(ctx)?.onToolResult(event, scoped(ctx)),
+  );
+  pi.on("agent_settled", (_event, ctx) =>
+    runtimeFor(ctx)?.onSettled(scoped(ctx)),
+  );
+  pi.on("session_shutdown", (_event, ctx) => forgetSession(scoped(ctx)));
 }

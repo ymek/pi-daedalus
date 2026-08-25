@@ -132,6 +132,7 @@ const workSafe = fs.existsSync(
   path.join(root, "policies", "work-safe-endpoints.json"),
 );
 for (const required of [
+  "./extensions/setup-reconciler/index.ts",
   "./extensions/git-safety/index.ts",
   "./extensions/engineering-controller/index.ts",
   "./extensions/conductor/index.ts",

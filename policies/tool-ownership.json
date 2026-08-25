@@ -26,9 +26,9 @@
       "policy": "explicit command only; rejected while any repository goal owner is active"
     },
     {
-      "capability": "goal and native-lane projection",
+      "capability": "sole orchestration front door, task-specific tool activation, and goal/native-lane projection",
       "owner": "pi-developer-packages/conductor",
-      "policy": "reducer only; successful completion does not create another wakeup"
+      "policy": "routes into canonical owners only; initial active tool surface is Conductor alone; successful completion does not create another wakeup"
     },
     {
       "capability": "final task-wide audit and repair",

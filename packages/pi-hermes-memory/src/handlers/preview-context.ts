@@ -60,8 +60,8 @@ export function registerPreviewContextCommand(
         ctx.ui.notify(lines.join("\n"), "info");
         return;
       }
-      const activeProjectStore = resolveProjectStore(projectStore);
-      const activeProjectName = resolveProjectName(projectName);
+      const activeProjectStore = resolveProjectStore(projectStore, ctx);
+      const activeProjectName = resolveProjectName(projectName, ctx);
       const memoryBlock = store.formatForSystemPrompt();
       const projectBlock = activeProjectStore ? activeProjectStore.formatProjectBlock(activeProjectName ?? "") : "";
 

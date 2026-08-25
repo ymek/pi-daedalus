@@ -37,6 +37,10 @@
     "two-tier-memory"
   ],
   "license": "MIT",
+  "scripts": {
+    "test": "node --import ./scripts/typescript-source-hooks.mjs --test test/*.test.mts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/chandra447/pi-hermes-memory"
@@ -47,7 +51,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-tui": "^0.80.2",
-    "better-sqlite3": "^12.9.0",
+    "better-sqlite3": "^13.0.3",
     "strip-ansi": "7.2.0"
   }
 }

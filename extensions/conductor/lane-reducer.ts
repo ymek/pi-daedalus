@@ -45,6 +45,18 @@ export function reduceLaneEvent(
   );
   const current = index >= 0 ? checklist.lanes[index] : undefined;
   if (current?.eventKeys.includes(event.eventKey)) return checklist;
+  if (
+    event.type === "started" &&
+    current?.state === "running" &&
+    event.nativeRunId === current.nativeRunId
+  ) {
+    const lanes = [...checklist.lanes];
+    lanes[index] = {
+      ...current,
+      eventKeys: nextEventKeys(current, event.eventKey),
+    };
+    return { ...checklist, revision: checklist.revision + 1, lanes };
+  }
 
   let next: GoalLane;
   if (event.type === "started") {
@@ -56,11 +68,10 @@ export function reduceLaneEvent(
       throw new Error(`Writer lease is already active for ${event.taskId}.`);
     if (
       current &&
-      ["attention", "failed", "retry-planned"].includes(current.state) &&
       !(current.state === "retry-planned" && current.recovery === "relaunch")
     )
       throw new Error(
-        "A failed/attention lane must record recovery intent before relaunch.",
+        `An existing ${current.state} lane requires an approved relaunch before another native run can start.`,
       );
     if (event.authority === "writer" && !event.leaseId)
       throw new Error("Writer lanes require an ownership lease.");
@@ -85,6 +96,14 @@ export function reduceLaneEvent(
   } else {
     if (!current) throw new Error(`Lane ${event.taskId} has not started.`);
     next = { ...current, eventKeys: nextEventKeys(current, event.eventKey) };
+    if (
+      ["attention", "failed"].includes(event.type) &&
+      current.nativeRunId &&
+      event.nativeRunId !== current.nativeRunId
+    )
+      throw new Error(
+        `${event.type} native run ID must match the lane's current native run ID.`,
+      );
     if (event.type === "attention") {
       // Native control notices are informational only after a lane has failed
       // or completed. Reopening those states would let a delayed completion
@@ -93,10 +112,16 @@ export function reduceLaneEvent(
       else return checklist;
     }
     if (event.type === "failed") {
+      if (!["running", "attention", "retry-planned"].includes(current.state))
+        return checklist;
       next.state = "failed";
       next.failureClass = event.failureClass ?? "unknown";
     }
     if (event.type === "retry-planned") {
+      if (!["attention", "failed"].includes(current.state))
+        throw new Error(
+          `A ${current.state} lane cannot enter retry-planned recovery.`,
+        );
       if (!event.recovery)
         throw new Error("Retry planning requires a recovery method.");
       if (current.attempt >= current.retryCap) {
@@ -145,6 +170,20 @@ export function reduceLaneEvent(
       }
     }
     if (event.type === "accepted") {
+      if (
+        current.nativeRunId &&
+        event.nativeRunId !== current.nativeRunId
+      )
+        throw new Error(
+          "Accepted native run ID must match the lane's current native run ID.",
+        );
+      if (
+        !["running", "attention", "terminal"].includes(current.state) ||
+        Boolean(current.failureClass)
+      )
+        throw new Error(
+          "Only nonfailed running, attention, or successful terminal lanes can become accepted handoffs.",
+        );
       if (
         event.acceptedRevision === undefined ||
         !event.handoffArtifact ||

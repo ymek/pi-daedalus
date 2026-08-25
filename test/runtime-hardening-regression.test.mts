@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import {
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -56,7 +57,7 @@ async function hermesModules() {
           "--rootDir",
           join(sourceRoot, "packages/pi-hermes-memory/src"),
           "--outDir",
-          outputRoot,
+          join(outputRoot, "src"),
         ],
         { cwd: sourceRoot, stdio: "pipe" },
       );
@@ -66,6 +67,15 @@ async function hermesModules() {
         `Hermes test compilation failed: ${failure.stdout?.toString() ?? ""}${failure.stderr?.toString() ?? ""}`,
       );
     }
+    await copyFile(
+      join(sourceRoot, "packages/pi-hermes-memory/src/project-identity.js"),
+      join(outputRoot, "src/project-identity.js"),
+    );
+    await mkdir(join(outputRoot, "scripts"), { recursive: true });
+    await copyFile(
+      join(sourceRoot, "packages/pi-hermes-memory/scripts/skill-dirfd-helper.py"),
+      join(outputRoot, "scripts/skill-dirfd-helper.py"),
+    );
     const load = (relative: string) =>
       import(pathToFileURL(join(outputRoot, relative)).href);
     process.once("exit", () =>
@@ -73,13 +83,13 @@ async function hermesModules() {
     );
     return {
       root: outputRoot,
-      sessionTool: await load("tools/session-search-tool.js"),
-      childProcess: await load("handlers/pi-child-process.js"),
-      memoryStore: await load("store/memory-store.js"),
-      db: await load("store/db.js"),
-      standing: await load("store/standing-instructions.js"),
-      skills: await load("store/skill-store.js"),
-      skillsCommand: await load("handlers/skills-command.js"),
+      sessionTool: await load("src/tools/session-search-tool.js"),
+      childProcess: await load("src/handlers/pi-child-process.js"),
+      memoryStore: await load("src/store/memory-store.js"),
+      db: await load("src/store/db.js"),
+      standing: await load("src/store/standing-instructions.js"),
+      skills: await load("src/store/skill-store.js"),
+      skillsCommand: await load("src/handlers/skills-command.js"),
     };
   })();
   return compiledHermes;
@@ -463,7 +473,6 @@ test("Hermes stores harden package-owned roots and persisted artifacts under uma
 test("memory-skills uses a modal only in TUI and visible fallback in RPC/print", async () => {
   const { registerSkillsCommand } = (await hermesModules()).skillsCommand;
   const calls: string[] = [];
-  const messages: Array<{ content: string; display?: boolean }> = [];
   const command: { handler: (args: string, ctx: any) => Promise<void> }[] = [];
   const store = {
     async loadIndex() {
@@ -477,9 +486,6 @@ test("memory-skills uses a modal only in TUI and visible fallback in RPC/print",
     {
       registerCommand(_name: string, value: (typeof command)[number]) {
         command.push(value);
-      },
-      sendMessage(value: { content: string; display?: boolean }) {
-        messages.push(value);
       },
     } as never,
     store as never,
@@ -499,8 +505,9 @@ test("memory-skills uses a modal only in TUI and visible fallback in RPC/print",
     calls.some((call) => call.startsWith("notify:")),
     true,
   );
+  const callsBeforePrint = calls.length;
   await command[0]!.handler("", { mode: "print", ui });
-  assert.equal(messages.at(-1)?.display, true);
+  assert.equal(calls.slice(callsBeforePrint).some((call) => call.startsWith("notify:")), true);
 });
 
 test("hardening disposition records the baseline extension boundary and declared file identities only", async () => {

@@ -1,0 +1,64 @@
+schema_version: 1
+template_id: event_driven_flow_chart.v1
+title: pi-global-session-runtime-flow
+owner: Codex
+date: "2026-08-24"
+status: approved
+system: PI Global runtime
+source_plan: docs/plans/2026-08-24-pi-global-session-runtime-repair.yaml
+source_spec_sheet: docs/specs/2026-08-24-pi-global-session-runtime-spec.md
+objective:
+  restated: Keep every live session independent while making workflow progress nonblocking and evidence current.
+flow_chart:
+  style: event_driven
+  nodes:
+    - { id: N1, label: session event received, type: event }
+    - { id: N2, label: resolve stable session and workspace scope, type: process }
+    - { id: N3, label: load or create scoped runtime, type: process }
+    - { id: N4, label: apply command tool or lifecycle event, type: process }
+    - { id: N5, label: verify integrity and current source fingerprint, type: decision }
+    - { id: N6, label: persist scoped state and refresh owning UI, type: output }
+    - { id: N7, label: return retryable actionable status, type: output }
+  edges:
+    - { from: N1, to: N2, condition: always }
+    - { from: N2, to: N3, condition: valid stable identity }
+    - { from: N3, to: N4, condition: runtime available }
+    - { from: N4, to: N5, condition: proof or mutation boundary }
+    - { from: N5, to: N6, condition: current and authorized }
+    - { from: N5, to: N7, condition: recoverable stale or missing evidence }
+actual_events_by_step:
+  - { step: 1, event: session_start, outcome: one scoped runtime is registered }
+  - { step: 2, event: command or tool_call, outcome: only the initiating scope changes }
+  - { step: 3, event: native lifecycle, outcome: durable run ownership selects recipients }
+  - { step: 4, event: session_shutdown, outcome: only the departing scope is removed }
+all_possible_events_by_step:
+  - step: 1
+    possible_events: [session_start, before_agent_start, input, tool_call, tool_result, agent_settled, session_shutdown, native_lifecycle]
+    outcomes: [scoped update, scoped retryable status, integrity rejection, no-op for foreign event]
+failure_recovery_paths:
+  - failure: source fingerprint changed
+    detection: proof boundary recomputation
+    retry_timeout_fallback: invalidate stale proof and continue from validation
+    terminal_outcome: none
+  - failure: setup transaction already running
+    detection: fenced lock owner
+    retry_timeout_fallback: wait then read committed receipt
+    terminal_outcome: explicit setup failure only when the owner fails
+inputs_transformations_outputs_side_effects:
+  inputs: [session identity, workspace, command, tool event, native event]
+  transformations: [scope resolution, ownership matching, state transition, fingerprint comparison]
+  outputs: [session status, persisted receipt, UI refresh]
+  side_effects: [session-owned file write, bounded global setup transaction]
+invariants:
+  preconditions: [stable session identity for mutable session state]
+  postconditions: [foreign session state is unchanged]
+  must_never_happen: [global listener removal on one shutdown, stale proof accepted, process-wide tool hiding]
+risk_review:
+  user_behavior_breaks: [closing one task must not break another]
+  production_traffic_breaks: [native event bursts must remain bounded and serialized]
+  weird_data_breaks: [foreign malformed events must be ignored]
+  concurrency_time_order_breaks: [late events and shutdown races must remain session-scoped]
+cleanup_requirements:
+  remove_dead_code: true
+  remove_dead_or_unsafe_compatibility_paths: true
+  update_related_files: [extensions, packages/pi-hermes-memory, tests, README.md, CHANGELOG.md, SHA256SUMS]

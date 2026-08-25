@@ -29,8 +29,8 @@ import { MemoryStore } from "./store/memory-store.js";
 import { SkillStore } from "./store/skill-store.js";
 import { DatabaseManager } from "./store/db.js";
 import { indexSession, upsertSessionFileMetadata } from "./store/session-indexer.js";
-import { scheduleSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-backfill.js";
-import { scheduleLiveSessionIndex, waitForLiveSessionIndex, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-live-index.js";
+import { scheduleSessionBackfill } from "./handlers/session-backfill.js";
+import { cancelSessionLiveIndex, scheduleLiveSessionIndex, waitForSessionLiveIndex, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-live-index.js";
 import { parseSessionFile } from "./store/session-parser.js";
 import { registerMemoryTool } from "./tools/memory-tool.js";
 import { registerSkillTool } from "./tools/skill-tool.js";
@@ -53,11 +53,12 @@ import { StandingInstructions } from "./store/standing-instructions.js";
 import { STANDING_FILE } from "./constants.js";
 import { loadConfig } from "./config.js";
 import { shouldWarnAutoConsolidationFailure } from "./auto-consolidation-warning.js";
-import { detectProject, detectProjectSkills } from "./project.js";
+import { canonicalProjectRoot, detectProject, detectProjectSkills } from "./project.js";
 import { buildPromptContext } from "./prompt-context.js";
 import { migrateLegacyProjectMemoryDirs } from "./project-memory-migration.js";
 import { AGENT_ROOT } from "./paths.js";
 import { isDatabaseMigrationPending } from "./extension-root-migration.js";
+import { SessionProjectRegistry } from "./project-context.js";
 
 export function resolveProjectSkillDiscovery(
   skillStore: SkillStore,
@@ -104,15 +105,16 @@ export default function (pi: ExtensionAPI) {
 
   const shouldMigrateExtensionRoot = !configuredMemoryDir || pointsToLegacyMemoryDir;
   let persistenceInitialized = false;
+  let persistenceInitialization: Promise<void> | null = null;
+  let globalStoreLoad: Promise<void> | null = null;
+  let standingStoreLoad: Promise<void> | null = null;
 
   const store = new MemoryStore({ ...config, memoryDir: globalDir });
-  let project = detectProject(config.projectsMemoryDir);
-  let projectName = project.name ?? "";
-  const skillStore = new SkillStore({
+  const globalSkillStore = new SkillStore({
     globalSkillsDir: path.join(globalDir, "skills"),
     piGlobalSkillsDir: path.join(agentRoot, "skills"),
-    projectSkillsDir: project.memoryDir ? path.join(project.memoryDir, "skills") : null,
-    projectName: project.name,
+    projectSkillsDir: null,
+    projectName: null,
     legacySkillsDir: path.join(legacyGlobalDir, "skills"),
     migrationSentinelPath: path.join(globalDir, ".skills-migrated-to-extension-storage"),
   });
@@ -128,15 +130,6 @@ export default function (pi: ExtensionAPI) {
   }
   const sessionsDir = path.join(agentRoot, "sessions");
 
-  const refreshSkillProjectContext = (cwd?: string) => {
-    const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd);
-    return {
-      name: skillStore.getProjectName(),
-      skillsDir: skillStore.getProjectSkillsDir(),
-      resource,
-    };
-  };
-
   // Keep project memory available for users upgrading from the old
   // ~/.pi/agent/<project>/ layout. This is non-destructive: legacy folders
   // remain in place while entries are copied/merged into projects-memory/.
@@ -151,72 +144,148 @@ export default function (pi: ExtensionAPI) {
       memoryDir: projectInfo.memoryDir,
     });
   };
-  let projectMemoryDir = project.memoryDir ?? null;
-  let projectStore = createProjectStore(project);
-  let projectContextLoaded = false;
-  const projectStoreRef = () => projectStore;
-  const projectNameRef = () => projectName;
   let configureProjectStore: (candidate: MemoryStore | null) => void = () => {};
-  let configureMemoryToolProjectStore: (candidate: MemoryStore | null) => void = () => {};
-  const activateProjectContext = async (cwd: string): Promise<void> => {
-    const nextProject = detectProject(config.projectsMemoryDir, cwd);
-    const nextProjectMemoryDir = nextProject.memoryDir ?? null;
-    const changed = nextProjectMemoryDir !== projectMemoryDir;
-    if (changed) {
-      projectMemoryDir = nextProjectMemoryDir;
-      projectStore = createProjectStore(nextProject);
-      configureProjectStore(projectStore);
-      configureMemoryToolProjectStore(projectStore);
+  let configureMemoryToolProjectStore: (candidate: MemoryStore | null, projectName?: string | null) => void = () => {};
+  let skillMigration: Promise<void> | null = null;
+  const ensureSkillMigration = (): Promise<void> => {
+    if (!skillMigration) {
+      const attempt = globalSkillStore.migrateLegacySkills().then(() => undefined);
+      const guarded = attempt.catch((error) => {
+        if (skillMigration === guarded) skillMigration = null;
+        throw error;
+      });
+      skillMigration = guarded;
     }
-    project = nextProject;
-    projectName = nextProject.name ?? "";
-    refreshSkillProjectContext(cwd);
-    if (!projectContextLoaded || changed) {
-      await skillStore.migrateLegacySkills();
-      await skillStore.ensureDiscoveredRoots();
-      if (projectStore) await projectStore.loadFromDisk();
-      projectContextLoaded = true;
-    }
+    return skillMigration;
   };
+
+  const projectContexts = new SessionProjectRegistry<MemoryStore, SkillStore>(async (ctx) => {
+    const project = detectProject(config.projectsMemoryDir, ctx.cwd);
+    const projectStore = createProjectStore(project);
+    const skillStore = new SkillStore({
+      globalSkillsDir: path.join(globalDir, "skills"),
+      piGlobalSkillsDir: path.join(agentRoot, "skills"),
+      projectSkillsDir: project.memoryDir ? path.join(project.memoryDir, "skills") : null,
+      projectName: project.name,
+      legacySkillsDir: path.join(legacyGlobalDir, "skills"),
+      migrationSentinelPath: path.join(globalDir, ".skills-migrated-to-extension-storage"),
+    });
+
+    configureProjectStore(projectStore);
+    configureMemoryToolProjectStore(projectStore, project.name);
+    await ensureSkillMigration();
+    await skillStore.ensureDiscoveredRoots();
+    if (projectStore) await projectStore.loadFromDisk();
+
+    return {
+      projectRoot: canonicalProjectRoot(ctx.cwd),
+      projectName: project.name,
+      projectMemoryDir: project.memoryDir,
+      store: projectStore,
+      skills: skillStore,
+    };
+  });
+  const projectStoreRef = (ctx?: Parameters<typeof projectContexts.current>[0]) => ctx ? projectContexts.current(ctx)?.store ?? null : null;
+  const projectNameRef = (ctx?: Parameters<typeof projectContexts.current>[0]) => ctx ? projectContexts.current(ctx)?.projectName ?? null : null;
+  const skillStoreRef = (ctx?: Parameters<typeof projectContexts.current>[0]) => ctx ? projectContexts.current(ctx)?.skills ?? null : null;
+  const captureProjectContextLease = (ctx?: Parameters<typeof projectContexts.current>[0]) =>
+    ctx ? projectContexts.current(ctx) : null;
+  const shutdownProjectContexts = new WeakMap<object, NonNullable<ReturnType<typeof projectContexts.shutdown>>>();
+  const shutdownManagerKey = (ctx?: Parameters<typeof projectContexts.current>[0]): object | null =>
+    ctx && typeof ctx.sessionManager === "object" && ctx.sessionManager !== null
+      ? ctx.sessionManager
+      : null;
+  const shutdownProjectStoreRef = (ctx?: Parameters<typeof projectContexts.current>[0]) => {
+    const live = ctx ? projectContexts.current(ctx) : null;
+    const manager = shutdownManagerKey(ctx);
+    return live?.store ?? (manager ? shutdownProjectContexts.get(manager)?.store ?? null : null);
+  };
+  const shutdownProjectNameRef = (ctx?: Parameters<typeof projectContexts.current>[0]) => {
+    const live = ctx ? projectContexts.current(ctx) : null;
+    const manager = shutdownManagerKey(ctx);
+    return live?.projectName ?? (manager ? shutdownProjectContexts.get(manager)?.projectName ?? null : null);
+  };
+  // This is intentionally the first shutdown handler registered by Hermes.
+  // Pi awaits handlers in registration order, so generic tool/modal leases
+  // must retire before background cancellation, correction draining, and the
+  // explicitly trusted bounded shutdown flush.
+  pi.on("session_shutdown", (_event, ctx) => {
+    const retired = projectContexts.shutdown(ctx);
+    const manager = shutdownManagerKey(ctx);
+    if (retired && manager) shutdownProjectContexts.set(manager, retired);
+  });
   // Never written by review, consolidation or the correction detector — see
   // store/standing-instructions.ts for why provenance has to be structural.
   const standingStore = config.standingInstructionsEnabled !== false
     ? new StandingInstructions(path.join(globalDir, STANDING_FILE))
     : null;
 
+  const ensureGlobalStoreLoaded = (): Promise<void> => {
+    if (!globalStoreLoad) {
+      const attempt = Promise.resolve().then(() => store.loadFromDisk());
+      const guarded = attempt.catch((error) => {
+        if (globalStoreLoad === guarded) globalStoreLoad = null;
+        throw error;
+      });
+      globalStoreLoad = guarded;
+    }
+    return globalStoreLoad;
+  };
+
+  const ensureStandingStoreLoaded = (): Promise<void> => {
+    if (!standingStore) return Promise.resolve();
+    if (!standingStoreLoad) {
+      const attempt = Promise.resolve().then(() => standingStore.load());
+      const guarded = attempt.catch((error) => {
+        if (standingStoreLoad === guarded) standingStoreLoad = null;
+        throw error;
+      });
+      standingStoreLoad = guarded;
+    }
+    return standingStoreLoad;
+  };
+
+  const ensurePersistence = (): Promise<void> => {
+    if (!persistenceInitialization) {
+      const attempt = (async () => {
+        try {
+          await migrateThenSyncMarkdownMemories(
+            dbManager,
+            shouldMigrateExtensionRoot ? legacyGlobalDir : null,
+            globalDir,
+            config.projectsMemoryDir,
+            agentRoot,
+            {
+              onMigrationSucceeded: () => {
+                databaseMigrationPending = false;
+                dbManager.setOpenGuard(null);
+              },
+            },
+          );
+          persistenceInitialized = true;
+        } catch {
+          // Best-effort only: migration or SQLite backfill must not block startup.
+        }
+      })();
+      persistenceInitialization = attempt.then(() => {
+        if (!persistenceInitialized && persistenceInitialization) {
+          persistenceInitialization = null;
+        }
+      });
+    }
+    return persistenceInitialization;
+  };
+
   // ── 1. Load memory from disk on session start ──
   pi.on("session_start", async (_event, ctx) => {
-    if (!persistenceInitialized) {
-      try {
-        await migrateThenSyncMarkdownMemories(
-          dbManager,
-          shouldMigrateExtensionRoot ? legacyGlobalDir : null,
-          globalDir,
-          config.projectsMemoryDir,
-          agentRoot,
-          {
-            onMigrationSucceeded: () => {
-              databaseMigrationPending = false;
-              dbManager.setOpenGuard(null);
-            },
-          },
-        );
-        persistenceInitialized = true;
-      } catch {
-        // Best-effort only: migration or SQLite backfill must not block startup.
-      }
-    }
-
-    await store.loadFromDisk();
-    if (standingStore) await standingStore.load();
-    await activateProjectContext(ctx.cwd);
+    await ensurePersistence();
+    await ensureGlobalStoreLoaded();
+    await ensureStandingStoreLoaded();
+    await projectContexts.start(ctx);
 
     if (persistenceInitialized) scheduleSessionBackfill(dbManager, sessionsDir, {
       notify: (message, level) => {
-        const ui = (ctx as { ui?: { notify?: (message: string, level?: string) => void } }).ui;
-        if (ui?.notify) {
-          ui.notify(message, level);
-        } else if (level === "error" || level === "warning") {
+        if (level === "error" || level === "warning") {
           console.warn(message);
         } else {
           console.info(message);
@@ -225,12 +294,28 @@ export default function (pi: ExtensionAPI) {
     });
   });
 
-  registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir);
+  pi.on("resources_discover", async (event, ctx) => {
+    const discoveryCtx = {
+      ...ctx,
+      cwd: (event as { cwd?: string }).cwd ?? ctx.cwd,
+    };
+    const active = await projectContexts.ensure(discoveryCtx);
+    const skillPaths = [globalSkillStore.getGlobalSkillsDir()];
+    const projectSkillsDir = active?.skills?.getProjectSkillsDir();
+    if (projectSkillsDir) skillPaths.push(projectSkillsDir);
+    return { skillPaths };
+  });
 
   // ── 2. Inject memory policy by default; legacy mode keeps full frozen memory blocks ──
   pi.on("before_agent_start", async (event, ctx) => {
-    await activateProjectContext(ctx.cwd);
-    const promptContext = await buildPromptContext(config, store, projectStoreRef(), projectNameRef(), standingStore);
+    const active = await projectContexts.ensure(ctx);
+    const promptContext = await buildPromptContext(
+      config,
+      store,
+      active?.store ?? null,
+      active?.projectName ?? "",
+      standingStore,
+    );
 
     if (promptContext) {
       return {
@@ -240,13 +325,26 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── 3. Register action-specific memory write tools with SQLite sync ──
-  configureMemoryToolProjectStore = registerMemoryTool(pi, store, projectStoreRef, dbManager, projectNameRef);
+  configureMemoryToolProjectStore = registerMemoryTool(
+    pi,
+    store,
+    projectStoreRef,
+    dbManager,
+    projectNameRef,
+    captureProjectContextLease,
+    (lease) => projectContexts.isLive(lease),
+  );
   pi.on("tool_call", async (_event, ctx) => {
-    await activateProjectContext(ctx.cwd);
+    await projectContexts.ensure(ctx);
   });
 
   // ── 4. Register the skill tool ──
-  registerSkillTool(pi, skillStore);
+  registerSkillTool(
+    pi,
+    skillStoreRef,
+    captureProjectContextLease,
+    (lease) => projectContexts.isLive(lease),
+  );
 
   // ── 5. Setup background learning loop (with tool-call-aware nudge) ──
   setupBackgroundReview(pi, store, projectStoreRef, config, {
@@ -254,10 +352,24 @@ export default function (pi: ExtensionAPI) {
     projectName: projectNameRef,
   });
 
-  // ── 6. Setup session-end flush ──
-  setupSessionFlush(pi, store, projectStoreRef, config, dbManager, projectNameRef);
+  // ── 6. Cancel/drain correction work before the trusted shutdown flush ──
+  setupCorrectionDetector(pi, store, projectStoreRef, config, dbManager, projectNameRef);
 
-  // ── 7. Setup auto-consolidation (inject consolidator into stores) ──
+  // ── 7. Setup session-end flush ──
+  setupSessionFlush(
+    pi,
+    store,
+    shutdownProjectStoreRef,
+    config,
+    dbManager,
+    shutdownProjectNameRef,
+  );
+  pi.on("session_shutdown", (_event, ctx) => {
+    const manager = shutdownManagerKey(ctx);
+    if (manager) shutdownProjectContexts.delete(manager);
+  });
+
+  // ── 8. Setup auto-consolidation (inject consolidator into stores) ──
   // Keep the failure in the tool result regardless; session-console logging is
   // separately configurable for users who already monitor tool results (#135).
   const runAutoConsolidation = async (
@@ -290,15 +402,27 @@ export default function (pi: ExtensionAPI) {
       runAutoConsolidation(target, candidate, target === "memory" ? "project" : target, signal),
     );
   };
-  configureProjectStore(projectStore);
-  registerConsolidateCommand(pi, store, config.consolidationTimeoutMs, projectStoreRef, projectNameRef, config, dbManager);
-
-  // ── 8. Setup correction detection ──
-  setupCorrectionDetector(pi, store, projectStoreRef, config, dbManager, projectNameRef);
+  registerConsolidateCommand(
+    pi,
+    store,
+    config.consolidationTimeoutMs,
+    projectStoreRef,
+    projectNameRef,
+    config,
+    dbManager,
+    {},
+    captureProjectContextLease,
+    (lease) => projectContexts.isLive(lease),
+  );
 
   // ── 9. Register commands ──
   registerInsightsCommand(pi, store, projectStoreRef, projectNameRef);
-  registerSkillsCommand(pi, skillStore);
+  registerSkillsCommand(
+    pi,
+    skillStoreRef,
+    captureProjectContextLease,
+    (lease) => projectContexts.isLive(lease),
+  );
   registerInterviewCommand(pi, store);
   registerSwitchProjectCommand(pi, config);
   registerLearnMemoryCommand(pi);
@@ -318,21 +442,14 @@ export default function (pi: ExtensionAPI) {
   registerMemorySearchTool(pi, dbManager);
   registerIndexSessionsCommand(pi);
 
-  // ── 12. Auto-index session on shutdown ──
-  // Registered last, so this runs after the session-flush shutdown handler and
-  // is the final DB activity. Closing here truncates the WAL via
-  // PRAGMA wal_checkpoint(TRUNCATE); without it the WAL only grows to its
-  // high-water mark and is never reclaimed across sessions.
-  //
-  // Ordering is safe: Pi's ExtensionRunner.emit() runs same-extension handlers
-  // sequentially in registration order and awaits each one, so the flush above
-  // fully completes before close() runs. WARNING: do not register another
-  // DB-writing session_shutdown handler after this block — it would run after
-  // close() and silently no-op.
+  // ── 12. Auto-index only the session that is shutting down ──
+  // The database manager is extension/process-scoped. Closing it here races
+  // every other live session, so handles remain open until process teardown.
   pi.on("session_shutdown", async (_event, ctx) => {
+    cancelSessionLiveIndex(ctx.sessionManager);
     try {
       const sessionFile = ctx.sessionManager.getSessionFile();
-      if (sessionFile && require("node:fs").existsSync(sessionFile)) {
+      if (sessionFile && fs.existsSync(sessionFile)) {
         const sessionData = parseSessionFile(sessionFile);
         if (sessionData) {
           dbManager.withCorruptionRecovery(() => {
@@ -349,14 +466,10 @@ export default function (pi: ExtensionAPI) {
       // Silent fail — don't block shutdown
     } finally {
       try {
-        await Promise.all([
-          waitForSessionBackfill(SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS),
-          waitForLiveSessionIndex(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS),
-        ]);
+        await waitForSessionLiveIndex(ctx.sessionManager, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS);
       } catch {
         // Best effort only — shutdown should not be held up by indexing errors.
       }
-      try { dbManager.close(); } catch { /* best effort — never block shutdown */ }
     }
   });
 }

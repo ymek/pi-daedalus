@@ -12,8 +12,12 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { scanContent } from "./content-scanner.js";
 import { normalizeMemoryLookupText } from "./memory-lookup.js";
 import {
@@ -34,7 +38,14 @@ import type {
   MemoryOverflowStrategy,
 } from "../types.js";
 import { AGENT_ROOT } from "../paths.js";
-import { canonicalMarkdownIdentity, withMarkdownMutationLock } from "./markdown-mutation-lock.js";
+import {
+  assertMemoryMutationLive,
+  canonicalMarkdownIdentity,
+  isMemoryMutationLive,
+  MemoryMutationCancelled,
+  withMarkdownMutationLock,
+  type MemoryMutationFence,
+} from "./markdown-mutation-lock.js";
 
 const MAX_EXTERNAL_WRITE_RETRIES = 2;
 const RECOVERY_ACTIVE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -47,8 +58,23 @@ const CONFLICT_ACTIVE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const CONFLICT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const CONFLICT_MAX_COUNT = 32;
 const CONFLICT_MAX_BYTES = 64 * 1024 * 1024;
+const DIRFD_HELPER_PATH = fileURLToPath(new URL("../../scripts/skill-dirfd-helper.py", import.meta.url));
+const TRUSTED_PYTHON_CANDIDATES = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"];
+const execFileAsync = promisify(execFile);
 
 class ExternalMemoryWriteConflict extends Error {}
+class MemoryStorageRootChanged extends Error {
+  constructor(storageRoot: string) {
+    super(`Memory storage directory changed or detached after it was pinned: ${storageRoot}`);
+    this.name = "MemoryStorageRootChanged";
+  }
+}
+
+interface PinnedStorageRoot {
+  path: string;
+  dev: string;
+  ino: string;
+}
 
 export class MemoryStore {
   private memoryEntries: string[] = [];
@@ -60,6 +86,8 @@ export class MemoryStore {
   private consolidator: ((target: "memory" | "user" | "failure", signal?: AbortSignal) => Promise<ConsolidationResult>) | null = null;
   private overflowSince: Partial<Record<"memory" | "user" | "failure", number>> = {};
   private mutationObserver: ((target: "memory" | "user" | "failure", entries: string[]) => Promise<string | null | undefined>) | null = null;
+  private pinnedStorageRoot: PinnedStorageRoot | null = null;
+  private dirfdPythonPromise: Promise<string> | null = null;
 
   constructor(private config: MemoryConfig) {}
 
@@ -95,10 +123,194 @@ export class MemoryStore {
 
   private async resolveStoragePath(target: "memory" | "user" | "failure"): Promise<string> {
     const cached = this.storagePaths[target];
-    if (cached) return cached;
+    if (cached) {
+      await this.assertStorageRootAttached(cached);
+      return cached;
+    }
     const resolved = await canonicalMarkdownIdentity(this.pathFor(target));
+    await this.assertStorageRootAttached(resolved);
     this.storagePaths[target] = resolved;
     return resolved;
+  }
+
+  /**
+   * Pin the resolved storage directory by device/inode and fail closed if its
+   * pathname is later rebound. This covers cooperative sessions plus ordinary
+   * editor/Git directory replacements. It does not claim to defeat a malicious
+   * same-UID actor swapping the exact basename between this check and one
+   * immediately following filesystem syscall.
+   */
+  private async assertStorageRootAttached(filePath: string): Promise<void> {
+    const storageRoot = path.dirname(filePath);
+    if (process.platform === "win32") {
+      try {
+        const [state, resolved] = await Promise.all([
+          fs.lstat(storageRoot, { bigint: true }),
+          fs.realpath(storageRoot),
+        ]);
+        if (!state.isDirectory() || state.isSymbolicLink()
+          || path.normalize(resolved).toLowerCase() !== path.normalize(storageRoot).toLowerCase()) {
+          throw new MemoryStorageRootChanged(storageRoot);
+        }
+        const current = { path: storageRoot, dev: state.dev.toString(), ino: state.ino.toString() };
+        if (!this.pinnedStorageRoot) {
+          this.pinnedStorageRoot = current;
+          return;
+        }
+        if (this.pinnedStorageRoot.path !== current.path
+          || this.pinnedStorageRoot.dev !== current.dev
+          || this.pinnedStorageRoot.ino !== current.ino) {
+          throw new MemoryStorageRootChanged(this.pinnedStorageRoot.path);
+        }
+        return;
+      } catch (error) {
+        if (error instanceof MemoryStorageRootChanged) throw error;
+        throw new MemoryStorageRootChanged(storageRoot);
+      }
+    }
+    let handle: Awaited<ReturnType<typeof fs.open>>;
+    try {
+      handle = await fs.open(
+        storageRoot,
+        fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+      );
+    } catch {
+      throw new MemoryStorageRootChanged(storageRoot);
+    }
+    try {
+      const state = await handle.stat({ bigint: true });
+      if (!state.isDirectory()) throw new MemoryStorageRootChanged(storageRoot);
+      const current = { path: storageRoot, dev: state.dev.toString(), ino: state.ino.toString() };
+      if (!this.pinnedStorageRoot) {
+        this.pinnedStorageRoot = current;
+        return;
+      }
+      if (this.pinnedStorageRoot.path !== current.path
+        || this.pinnedStorageRoot.dev !== current.dev
+        || this.pinnedStorageRoot.ino !== current.ino) {
+        throw new MemoryStorageRootChanged(this.pinnedStorageRoot.path);
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async assertStorageMutationBoundary(
+    filePath: string,
+    fence: MemoryMutationFence,
+  ): Promise<void> {
+    assertMemoryMutationLive(fence);
+    await this.assertStorageRootAttached(filePath);
+    assertMemoryMutationLive(fence);
+  }
+
+  private async openPinnedStorageRoot(filePath: string): Promise<Awaited<ReturnType<typeof fs.open>>> {
+    const storageRoot = path.dirname(filePath);
+    if (process.platform === "win32") {
+      throw new MemoryStorageRootChanged(`${storageRoot} (anchored writes require POSIX dirfd support)`);
+    }
+    let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
+    try {
+      handle = await fs.open(storageRoot, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+      const state = await handle.stat({ bigint: true });
+      const pinned = this.pinnedStorageRoot;
+      if (!state.isDirectory() || !pinned || pinned.path !== storageRoot
+        || pinned.dev !== state.dev.toString() || pinned.ino !== state.ino.toString()) {
+        throw new MemoryStorageRootChanged(pinned?.path ?? storageRoot);
+      }
+      return handle;
+    } catch (error) {
+      try { await handle?.close(); } catch { /* preserve attachment failure */ }
+      if (error instanceof MemoryStorageRootChanged) throw error;
+      throw new MemoryStorageRootChanged(storageRoot);
+    }
+  }
+
+  private async trustedDirfdPython(): Promise<string> {
+    this.dirfdPythonPromise ??= (async () => {
+      await fs.access(DIRFD_HELPER_PATH, fsConstants.R_OK);
+      for (const candidate of TRUSTED_PYTHON_CANDIDATES) {
+        try {
+          await fs.access(candidate, fsConstants.X_OK);
+          const resolved = await fs.realpath(candidate);
+          await execFileAsync(resolved, [DIRFD_HELPER_PATH, "capability"], { timeout: 5_000, maxBuffer: 64 * 1024 });
+          return resolved;
+        } catch { /* try the next fixed interpreter */ }
+      }
+      throw new Error("Anchored memory mutation requires a trusted Python 3 dirfd helper.");
+    })();
+    try {
+      return await this.dirfdPythonPromise;
+    } catch (error) {
+      this.dirfdPythonPromise = null;
+      throw error;
+    }
+  }
+
+  private async runMemoryDirfdCommit(
+    handle: Awaited<ReturnType<typeof fs.open>>,
+    operands: readonly string[],
+    content: Buffer,
+    fence: MemoryMutationFence,
+  ): Promise<{ digest: string; size: string }> {
+    const python = await this.trustedDirfdPython();
+    assertMemoryMutationLive(fence);
+    return new Promise((resolve, reject) => {
+      const child = spawn(python, [DIRFD_HELPER_PATH, "memory_commit", ...operands], {
+        stdio: ["pipe", "pipe", "pipe", handle.fd],
+      });
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      let settled = false;
+      const finish = (error?: Error, value?: { digest: string; size: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        clearInterval(livenessPoll);
+        if (error) reject(error);
+        else resolve(value!);
+      };
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        finish(new Error("Anchored memory commit exceeded its 30 second deadline."));
+      }, 30_000);
+      timeout.unref();
+      const livenessPoll = setInterval(() => {
+        if (isMemoryMutationLive(fence)) return;
+        child.kill("SIGKILL");
+        finish(new MemoryMutationCancelled());
+      }, 5);
+      livenessPoll.unref();
+      child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
+      child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
+      child.on("error", (error) => finish(error));
+      child.on("close", (code) => {
+        if (code === 0) {
+          try { finish(undefined, JSON.parse(Buffer.concat(stdout).toString("utf8"))); }
+          catch (error) { finish(error as Error); }
+          return;
+        }
+        const raw = Buffer.concat(stderr).toString("utf8").trim();
+        let errorCode = "EIO";
+        let message = raw || `dirfd helper exited ${code}`;
+        try {
+          const parsed = JSON.parse(raw) as { code?: string; message?: string };
+          errorCode = parsed.code ?? errorCode;
+          message = parsed.message ?? message;
+        } catch { /* retain helper stderr */ }
+        const error = new Error(message) as NodeJS.ErrnoException;
+        error.code = errorCode;
+        finish(error);
+      });
+      child.stdin!.on("error", (error) => {
+        if ((error as NodeJS.ErrnoException).code !== "EPIPE") finish(error);
+      });
+      child.stdin!.end(content);
+    });
+  }
+
+  private storageRootFailure(target: "memory" | "user" | "failure", error: MemoryStorageRootChanged): MemoryResult {
+    return { success: false, error: error.message, target };
   }
 
   private entriesFor(target: "memory" | "user" | "failure"): string[] {
@@ -145,8 +357,13 @@ export class MemoryStore {
   // ─── Load from disk ───
 
   async loadFromDisk(): Promise<void> {
+    if (this.pinnedStorageRoot) {
+      await this.assertStorageRootAttached(path.join(this.pinnedStorageRoot.path, "MEMORY.md"));
+    }
     await fs.mkdir(this.memoryDir, { recursive: true, mode: 0o700 });
-    await fs.chmod(this.memoryDir, 0o700);
+    const bootstrapPath = await canonicalMarkdownIdentity(this.pathFor("memory"));
+    await this.assertStorageRootAttached(bootstrapPath);
+    await fs.chmod(path.dirname(bootstrapPath), 0o700);
     for (const target of ["memory", "user", "failure"] as const) {
       const filePath = await this.resolveStoragePath(target);
       try {
@@ -172,8 +389,21 @@ export class MemoryStore {
 
   // ─── CRUD ───
 
-  async add(target: "memory" | "user" | "failure", content: string, signal?: AbortSignal): Promise<MemoryResult> {
-    return this.addWithConsolidation(target, content, signal, 1, "Entry added.");
+  async add(
+    target: "memory" | "user" | "failure",
+    content: string,
+    signal?: AbortSignal,
+    fence: MemoryMutationFence = {},
+  ): Promise<MemoryResult> {
+    return this.addWithConsolidation(
+      target,
+      content,
+      signal,
+      1,
+      "Entry added.",
+      undefined,
+      { ...fence, signal: fence.signal ?? signal },
+    );
   }
 
   async addFailure(content: string, options: {
@@ -182,10 +412,10 @@ export class MemoryStore {
     toolState?: string;
     correctedTo?: string;
     project?: string;
-  }): Promise<MemoryResult> {
+  }, fence: MemoryMutationFence = {}): Promise<MemoryResult> {
     const failureText = this.buildFailureMemoryText(content, options);
     return this.addWithConsolidation(
-      "failure", failureText, undefined, 1, "Failure memory saved: " + options.category, options.project,
+      "failure", failureText, fence.signal, 1, "Failure memory saved: " + options.category, options.project, fence,
     );
   }
 
@@ -209,6 +439,7 @@ export class MemoryStore {
     addedMessage: string,
     project: string | undefined,
     markMutation: () => void,
+    fence: MemoryMutationFence,
   ): Promise<MemoryResult> {
     void signal; // _add is local persistence only; consolidation consumes cancellation upstream.
     content = content.trim();
@@ -242,7 +473,7 @@ export class MemoryStore {
       const strategy = this.memoryOverflowStrategy();
 
       if (strategy === "fifo-evict") {
-        const result = await this.fifoEvictAndAdd(target, entries, encoded, content.length, limit);
+        const result = await this.fifoEvictAndAdd(target, entries, encoded, content.length, limit, fence);
         if (result.success) markMutation();
         return result;
       }
@@ -252,7 +483,7 @@ export class MemoryStore {
 
     entries.push(encoded);
     this.setEntries(target, entries);
-    await this.saveToDisk(target);
+    await this.saveToDisk(target, fence);
     markMutation();
 
     return this.successResponse(target, addedMessage);
@@ -265,10 +496,12 @@ export class MemoryStore {
     retriesLeft: number,
     addedMessage: string,
     project?: string,
+    fence: MemoryMutationFence = {},
   ): Promise<MemoryResult> {
     const result = await this.runTargetMutation(
       target,
-      (markMutation) => this._add(target, content, signal, addedMessage, project, markMutation),
+      (markMutation) => this._add(target, content, signal, addedMessage, project, markMutation, fence),
+      fence,
     );
     if (
       result.success
@@ -312,7 +545,8 @@ export class MemoryStore {
       return { ...result, error: `${result.error} Auto-consolidation succeeded but reloading memory failed: ${String(err).slice(0, 200)}` };
     }
 
-    const retried = await this.addWithConsolidation(target, content, signal, retriesLeft - 1, addedMessage, project);
+    assertMemoryMutationLive(fence);
+    const retried = await this.addWithConsolidation(target, content, signal, retriesLeft - 1, addedMessage, project, fence);
     if (retried.success || !retried.error?.startsWith("Memory at ")) return retried;
     return { ...retried, error: `${retried.error} Auto-consolidation ran but did not free enough space.` };
   }
@@ -323,6 +557,7 @@ export class MemoryStore {
     encoded: string,
     contentLength: number,
     limit: number,
+    fence: MemoryMutationFence,
   ): Promise<MemoryResult> {
     if (encoded.length > limit) {
       return this.memoryFullError(target, contentLength);
@@ -338,7 +573,7 @@ export class MemoryStore {
 
     remaining.push(encoded);
     this.setEntries(target, remaining);
-    await this.saveToDisk(target);
+    await this.saveToDisk(target, fence);
 
     return {
       ...this.successResponse(
@@ -367,7 +602,7 @@ export class MemoryStore {
   async applyMutationPlan(
     target: "memory" | "user" | "failure",
     operations: MemoryMutationOperation[],
-    options: { requireShrink?: boolean } = {},
+    options: { requireShrink?: boolean; signal?: AbortSignal; isLive?: () => boolean } = {},
   ): Promise<MemoryResult> {
     return this.runTargetMutation(target, async (markMutation) => {
       await this.syncTargetFromDiskIfChanged(target);
@@ -447,16 +682,22 @@ export class MemoryStore {
       }
 
       this.setEntries(target, plannedEntries);
-      await this.saveToDisk(target);
+      await this.saveToDisk(target, options);
       markMutation();
       return this.successResponse(target, `Applied ${operations.length} memory operations atomically.`);
-    });
+    }, options);
   }
 
-  async replace(target: "memory" | "user" | "failure", oldText: string, newContent: string): Promise<MemoryResult> {
+  async replace(
+    target: "memory" | "user" | "failure",
+    oldText: string,
+    newContent: string,
+    fence: MemoryMutationFence = {},
+  ): Promise<MemoryResult> {
     return this.runTargetMutation(
       target,
-      (markMutation) => this.replaceUnlocked(target, oldText, newContent, markMutation),
+      (markMutation) => this.replaceUnlocked(target, oldText, newContent, markMutation, fence),
+      fence,
     );
   }
 
@@ -465,6 +706,7 @@ export class MemoryStore {
     oldText: string,
     newContent: string,
     markMutation: () => void,
+    fence: MemoryMutationFence,
   ): Promise<MemoryResult> {
     oldText = normalizeMemoryLookupText(oldText);
     newContent = newContent.trim();
@@ -507,16 +749,21 @@ export class MemoryStore {
     }
 
     this.setEntries(target, testEntries);
-    await this.saveToDisk(target);
+    await this.saveToDisk(target, fence);
     markMutation();
 
     return this.successResponse(target, "Entry replaced.");
   }
 
-  async remove(target: "memory" | "user" | "failure", oldText: string): Promise<MemoryResult> {
+  async remove(
+    target: "memory" | "user" | "failure",
+    oldText: string,
+    fence: MemoryMutationFence = {},
+  ): Promise<MemoryResult> {
     return this.runTargetMutation(
       target,
-      (markMutation) => this.removeUnlocked(target, oldText, markMutation),
+      (markMutation) => this.removeUnlocked(target, oldText, markMutation, fence),
+      fence,
     );
   }
 
@@ -524,6 +771,7 @@ export class MemoryStore {
     target: "memory" | "user" | "failure",
     oldText: string,
     markMutation: () => void,
+    fence: MemoryMutationFence,
   ): Promise<MemoryResult> {
     oldText = normalizeMemoryLookupText(oldText);
     if (!oldText) return { success: false, error: "old_text cannot be empty." };
@@ -543,7 +791,7 @@ export class MemoryStore {
 
     const matchedEntries = new Set(matches);
     this.setEntries(target, entries.filter((entry) => !matchedEntries.has(entry)));
-    await this.saveToDisk(target);
+    await this.saveToDisk(target, fence);
     markMutation();
 
     return this.successResponse(target, "Entry removed.");
@@ -780,6 +1028,36 @@ export class MemoryStore {
     }
   }
 
+  private async applyPublishedFileMode(filePath: string): Promise<void> {
+    await fs.chmod(filePath, 0o600);
+  }
+
+  private async readPublishedFileState(
+    filePath: string,
+  ): Promise<{ entries: string[]; fingerprint: string; size: number }> {
+    return this.readFileState(filePath);
+  }
+
+  private async verifyPublishedFileState(
+    target: "memory" | "user" | "failure",
+    filePath: string,
+    publishedFingerprint: string,
+  ): Promise<void> {
+    const publishedState = await this.readPublishedFileState(filePath);
+    if (publishedState.fingerprint === publishedFingerprint) return;
+
+    this.setEntries(target, [...new Set(publishedState.entries)]);
+    this.fileFingerprints[filePath] = publishedState.fingerprint;
+    throw new ExternalMemoryWriteConflict();
+  }
+
+  private async runPostCommitPrune(
+    filePath: string,
+    fence: MemoryMutationFence = {},
+  ): Promise<void> {
+    await this.pruneRecoveryFiles(filePath, 0, fence);
+  }
+
   private async syncTargetFromDiskIfChanged(target: "memory" | "user" | "failure"): Promise<void> {
     const filePath = await this.resolveStoragePath(target);
     const state = await this.readFileState(filePath);
@@ -798,10 +1076,25 @@ export class MemoryStore {
     target: "memory" | "user" | "failure",
     storagePath: string,
     result: MemoryResult,
+    fence: MemoryMutationFence,
   ): Promise<MemoryResult> {
-    const state = await this.readFileState(storagePath);
-    this.setEntries(target, [...new Set(state.entries)]);
-    this.fileFingerprints[storagePath] = state.fingerprint;
+    let state: { entries: string[]; fingerprint: string; size: number };
+    try {
+      await this.assertStorageRootAttached(storagePath);
+      state = await this.readFileState(storagePath);
+      this.setEntries(target, [...new Set(state.entries)]);
+      this.fileFingerprints[storagePath] = state.fingerprint;
+    } catch (error) {
+      if (error instanceof MemoryStorageRootChanged) throw error;
+      // The durable publish already completed. A transient post-commit reread
+      // cannot turn that commit into a reported failure; the in-memory entries
+      // and publish fingerprint describe the inode linked into place.
+      state = {
+        entries: [...this.entriesFor(target)],
+        fingerprint: this.fileFingerprints[storagePath] ?? "missing",
+        size: 0,
+      };
+    }
 
     let finalized = result;
     if (result.success) {
@@ -815,9 +1108,15 @@ export class MemoryStore {
       if (result.entries) finalized.entries = result.entries;
     }
 
-    if (!this.mutationObserver) return finalized;
+    if (!this.mutationObserver || !isMemoryMutationLive(fence)) return finalized;
 
-    const warning = await this.mutationObserver(target, [...state.entries]);
+    let warning: string | null | undefined;
+    try {
+      warning = await this.mutationObserver(target, [...state.entries]);
+    } catch {
+      return finalized;
+    }
+    if (!isMemoryMutationLive(fence)) return finalized;
     if (!warning || !finalized.success) return finalized;
 
     const warnings = [...(finalized.warnings ?? []), warning];
@@ -832,163 +1131,207 @@ export class MemoryStore {
   private async runTargetMutation(
     target: "memory" | "user" | "failure",
     mutation: (markMutation: () => void) => Promise<MemoryResult>,
+    fence: MemoryMutationFence = {},
   ): Promise<MemoryResult> {
-    const storagePath = await this.resolveStoragePath(target);
-    return withMarkdownMutationLock(storagePath, async () => {
-      for (let attempt = 0; ; attempt++) {
-        let mutated = false;
-        try {
-          const result = await mutation(() => {
-            mutated = true;
-          });
-          if (result.success) {
-            // saveToDisk stamps fileFingerprints on success. If an editor
-            // truncates/replaces the file after publish returns, refuse the
-            // phantom success and retry against disk truth.
-            const expectedFingerprint = this.fileFingerprints[storagePath];
-            if (expectedFingerprint !== undefined) {
-              const state = await this.readFileState(storagePath);
-              if (state.fingerprint !== expectedFingerprint) {
-                this.setEntries(target, [...new Set(state.entries)]);
-                this.fileFingerprints[storagePath] = state.fingerprint;
-                throw new ExternalMemoryWriteConflict();
+    let storagePath: string | null = null;
+    try {
+      assertMemoryMutationLive(fence);
+      const resolvedStoragePath = await this.resolveStoragePath(target);
+      storagePath = resolvedStoragePath;
+      const attachedFence: MemoryMutationFence = {
+        ...fence,
+        assertAttached: () => this.assertStorageRootAttached(resolvedStoragePath),
+      };
+      return await withMarkdownMutationLock(resolvedStoragePath, async () => {
+        for (let attempt = 0; ; attempt++) {
+          let mutated = false;
+          try {
+            assertMemoryMutationLive(fence);
+            const result = await mutation(() => {
+              mutated = true;
+            });
+            if (!mutated) assertMemoryMutationLive(fence);
+            if (result.success) {
+              // saveToDisk stamps fileFingerprints on success. If an editor
+              // truncates/replaces the file after publish returns, refuse the
+              // phantom success and retry against disk truth.
+              const expectedFingerprint = this.fileFingerprints[resolvedStoragePath];
+              if (expectedFingerprint !== undefined) {
+                try {
+                  await this.assertStorageRootAttached(resolvedStoragePath);
+                  const state = await this.readFileState(resolvedStoragePath);
+                  if (state.fingerprint !== expectedFingerprint) {
+                    this.setEntries(target, [...new Set(state.entries)]);
+                    this.fileFingerprints[resolvedStoragePath] = state.fingerprint;
+                    throw new ExternalMemoryWriteConflict();
+                  }
+                } catch (error) {
+                  if (error instanceof ExternalMemoryWriteConflict) throw error;
+                  // The link is the commit point. A transient verification read
+                  // after it cannot reclassify a successfully published inode.
+                }
               }
             }
-          }
-          if (result.success && mutated) this.clearOverflow(target);
-          return await this.finalizeTargetMutation(target, storagePath, result);
-        } catch (error) {
-          delete this.fileFingerprints[storagePath];
-          const state = await this.readFileState(storagePath);
-          this.setEntries(target, [...new Set(state.entries)]);
-          this.fileFingerprints[storagePath] = state.fingerprint;
-          if (!(error instanceof ExternalMemoryWriteConflict)) throw error;
-          if (attempt >= MAX_EXTERNAL_WRITE_RETRIES) {
-            return await this.finalizeTargetMutation(target, storagePath, {
-              success: false,
-              error: "Memory file changed repeatedly during this update. No external changes were overwritten. If you edited the file manually, re-run the memory tool or /memory-sync-markdown after the file is stable.",
-            });
-          }
-        }
-      }
-    });
-  }
-
-  /**
-   * Atomic write: temp file + fs.rename().
-   * Creates temp files in the same directory as the target to avoid
-   * cross-device rename errors (EXDEV) when os.tmpdir() is on a different
-   * drive than the memory directory (common on Windows).
-   */
-  private async saveToDisk(target: "memory" | "user" | "failure"): Promise<void> {
-    const filePath = await this.resolveStoragePath(target);
-    const entries = this.entriesFor(target);
-    const content = entries.length ? entries.join(ENTRY_DELIMITER) : "";
-    const expectedFingerprint = this.fileFingerprints[filePath] ?? "missing";
-
-    // Use the memory directory for temp files so rename stays on the same device
-    const tmpDir = await fs.mkdtemp(path.join(path.dirname(filePath), ".tmp-"));
-    const tmpPath = path.join(tmpDir, "write.tmp");
-
-    try {
-      await fs.chmod(tmpDir, 0o700);
-      await fs.writeFile(tmpPath, content, { encoding: "utf-8", mode: 0o600 });
-      await fs.chmod(tmpPath, 0o600);
-      const currentState = await this.readFileState(filePath);
-      if (currentState.fingerprint !== expectedFingerprint) {
-        throw new ExternalMemoryWriteConflict();
-      }
-      await this.pruneRecoveryFiles(filePath, currentState.size);
-
-      if (expectedFingerprint === "missing") {
-        try {
-          await fs.link(tmpPath, filePath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-            throw new ExternalMemoryWriteConflict();
-          }
-          throw error;
-        }
-      } else {
-        const recoveryPath = this.recoveryPathFor(filePath);
-        const publishedIdentity = await this.fileIdentity(tmpPath);
-        try {
-          await fs.rename(filePath, recoveryPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            throw new ExternalMemoryWriteConflict();
-          }
-          throw error;
-        }
-        let published = false;
-        try {
-          const displacedState = await this.readFileState(recoveryPath);
-          if (displacedState.fingerprint !== expectedFingerprint) {
-            throw new ExternalMemoryWriteConflict();
-          }
-
-          await fs.link(tmpPath, filePath);
-          published = true;
-
-          const verifiedDisplacedState = await this.readFileState(recoveryPath);
-          if (verifiedDisplacedState.fingerprint !== expectedFingerprint) {
-            throw new ExternalMemoryWriteConflict();
-          }
-        } catch (error) {
-          let rollbackError: unknown;
-          if (published) {
-            try {
-              await this.preserveConflictFile(tmpPath, filePath, "local");
-            } catch (preservationError) {
-              void preservationError; // Best-effort conflict copy; rollback still runs.
+            if (result.success && mutated) this.clearOverflow(target);
+            return await this.finalizeTargetMutation(target, resolvedStoragePath, result, fence);
+          } catch (error) {
+            if (error instanceof MemoryStorageRootChanged) {
+              return this.storageRootFailure(target, error);
             }
-            try {
-              await this.rollbackPublishedFile(recoveryPath, filePath, publishedIdentity);
-            } catch (restorePublishedError) {
-              rollbackError = restorePublishedError;
+            delete this.fileFingerprints[resolvedStoragePath];
+            await this.assertStorageRootAttached(resolvedStoragePath);
+            const state = await this.readFileState(resolvedStoragePath);
+            this.setEntries(target, [...new Set(state.entries)]);
+            this.fileFingerprints[resolvedStoragePath] = state.fingerprint;
+            if (error instanceof MemoryMutationCancelled) {
+              return {
+                success: false,
+                error: error.message,
+                target,
+              };
             }
-          } else {
-            try {
-              await this.restoreDisplacedFile(recoveryPath, filePath);
-            } catch (restoreError) {
-              rollbackError = restoreError;
+            if (!(error instanceof ExternalMemoryWriteConflict)) throw error;
+            if (attempt >= MAX_EXTERNAL_WRITE_RETRIES) {
+              return await this.finalizeTargetMutation(target, resolvedStoragePath, {
+                success: false,
+                error: "Memory file changed repeatedly during this update. No external changes were overwritten. If you edited the file manually, re-run the memory tool or /memory-sync-markdown after the file is stable.",
+              }, fence);
             }
           }
-          if (rollbackError) throw rollbackError;
-          if ((error as NodeJS.ErrnoException).code === "EEXIST"
-            || error instanceof ExternalMemoryWriteConflict) {
-            throw new ExternalMemoryWriteConflict();
-          }
-          throw error;
         }
+      }, attachedFence);
+    } catch (error) {
+      if (error instanceof MemoryStorageRootChanged) {
+        return this.storageRootFailure(target, error);
       }
-
-      try { await this.unlinkPublishedTempLink(tmpPath); } catch (unlinkError) { void unlinkError; /* temp cleanup is best effort */ }
-
-      // Re-read after publish. An external truncate/cp can land between the
-      // link/rename and returning success; treat that as a write conflict so
-      // the caller retries against disk truth instead of reporting phantom state.
-      await fs.chmod(filePath, 0o600);
-      const publishedFingerprint = this.fingerprint(content);
-      this.fileFingerprints[filePath] = publishedFingerprint;
-      const publishedState = await this.readFileState(filePath);
-      if (publishedState.fingerprint !== publishedFingerprint) {
-        this.setEntries(target, [...new Set(publishedState.entries)]);
-        this.fileFingerprints[filePath] = publishedState.fingerprint;
-        throw new ExternalMemoryWriteConflict();
+      if (!(error instanceof MemoryMutationCancelled)) throw error;
+      if (storagePath) {
+        delete this.fileFingerprints[storagePath];
+        const state = await this.readFileState(storagePath);
+        this.setEntries(target, [...new Set(state.entries)]);
+        this.fileFingerprints[storagePath] = state.fingerprint;
       }
-      // Enforce the cap again after publishing the displaced snapshot. An
-      // individual source file can be larger than the entire recovery budget.
-      await this.pruneRecoveryFiles(filePath);
-    } catch (err) {
-      try { await fs.unlink(tmpPath); } catch (unlinkError) { void unlinkError; /* original error remains authoritative */ }
-      throw err;
-    } finally {
-      try { await fs.rm(tmpDir, { recursive: true, force: true }); } catch (cleanupError) { void cleanupError; /* temp cleanup is best effort */ }
+      return {
+        success: false,
+        error: error.message,
+        target,
+      };
     }
   }
 
-  private async restoreDisplacedFile(displacedPath: string, filePath: string): Promise<void> {
+  /**
+   * Atomic compare-and-publish. POSIX mutations run through the retained
+   * storage-directory descriptor; Windows keeps the guarded same-directory
+   * transaction used before the anchored helper was introduced.
+   */
+  private async saveToDisk(
+    target: "memory" | "user" | "failure",
+    fence: MemoryMutationFence = {},
+  ): Promise<void> {
+    const filePath = await this.resolveStoragePath(target);
+    await this.assertStorageMutationBoundary(filePath, fence);
+    const entries = this.entriesFor(target);
+    const content = Buffer.from(entries.length ? entries.join(ENTRY_DELIMITER) : "", "utf8");
+    const expectedFingerprint = this.fileFingerprints[filePath] ?? "missing";
+    if (process.platform === "win32") {
+      await this.saveToDiskWindows(filePath, content, expectedFingerprint, fence);
+      this.fileFingerprints[filePath] = this.fingerprint(content);
+      try { await this.pruneRecoveryFiles(filePath, 0, fence); } catch { /* retention is best effort */ }
+      return;
+    }
+    const rootHandle = await this.openPinnedStorageRoot(filePath);
+    const id = randomUUID();
+    const fileName = path.basename(filePath);
+    const stagedName = `.${fileName}.staged-${id}`;
+    const recoveryName = `.${fileName}.recovery-${Date.now()}-${id}`;
+    const lockName = `.${fileName}.mutation.lock`;
+    const publishedFingerprint = this.fingerprint(content);
+    try {
+      assertMemoryMutationLive(fence);
+      let committed: { digest: string; size: string };
+      try {
+        committed = await this.runMemoryDirfdCommit(
+          rootHandle,
+          [fileName, expectedFingerprint, stagedName, recoveryName, lockName],
+          content,
+          fence,
+        );
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EEXIST" || code === "ESTALE" || code === "ENOENT") {
+          throw new ExternalMemoryWriteConflict();
+        }
+        // The helper may lose its completion receipt after the pinned publish
+        // syscall. Reconcile against disk before reporting failure so a
+        // durable commit is never presented as rejected.
+        await this.assertStorageRootAttached(filePath);
+        const observed = await this.readFileState(filePath);
+        if (observed.fingerprint !== publishedFingerprint) throw error;
+        committed = {
+          digest: observed.fingerprint,
+          size: String(observed.size),
+        };
+      }
+      if (committed.digest !== publishedFingerprint || committed.size !== String(content.byteLength)) {
+        throw new ExternalMemoryWriteConflict();
+      }
+      this.fileFingerprints[filePath] = publishedFingerprint;
+      await this.assertStorageRootAttached(filePath);
+    } finally {
+      await rootHandle.close();
+    }
+  }
+
+  /**
+   * Windows lacks the POSIX dirfd/openat primitives used by the anchored
+   * helper. Preserve the established same-directory CAS transaction there;
+   * identity checks fail closed around every pathname mutation, and newer
+   * editor bytes are never overwritten by a stale expected fingerprint.
+   */
+  private async saveToDiskWindows(
+    filePath: string,
+    content: Buffer,
+    expectedFingerprint: string,
+    fence: MemoryMutationFence,
+  ): Promise<void> {
+    const tmpDir = await fs.mkdtemp(path.join(path.dirname(filePath), ".tmp-"));
+    const tmpPath = path.join(tmpDir, "write.tmp");
+    const recoveryPath = this.recoveryPathFor(filePath);
+    try {
+      await fs.writeFile(tmpPath, content, { mode: 0o600 });
+      await this.assertStorageMutationBoundary(filePath, fence);
+      if ((await this.readFileState(filePath)).fingerprint !== expectedFingerprint) {
+        throw new ExternalMemoryWriteConflict();
+      }
+      if (expectedFingerprint === "missing") {
+        await this.assertStorageMutationBoundary(filePath, fence);
+        await fs.link(tmpPath, filePath);
+      } else {
+        await this.assertStorageMutationBoundary(filePath, fence);
+        await fs.rename(filePath, recoveryPath);
+        try {
+          await this.assertStorageMutationBoundary(filePath, fence);
+          await fs.link(tmpPath, filePath);
+        } catch (error) {
+          try { await fs.link(recoveryPath, filePath); } catch { /* preserve newer target or recovery */ }
+          throw error;
+        }
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST" || code === "ENOENT") throw new ExternalMemoryWriteConflict();
+      throw error;
+    } finally {
+      try { await fs.rm(tmpDir, { recursive: true, force: true }); } catch { /* best-effort temp cleanup */ }
+    }
+  }
+
+  private async restoreDisplacedFile(
+    displacedPath: string,
+    filePath: string,
+    fence: MemoryMutationFence,
+  ): Promise<void> {
+    await this.assertStorageMutationBoundary(filePath, fence);
     try {
       await fs.link(displacedPath, filePath);
     } catch (error) {
@@ -1012,25 +1355,28 @@ export class MemoryStore {
     displacedPath: string,
     filePath: string,
     publishedIdentity: { dev: number; ino: number },
+    fence: MemoryMutationFence,
   ): Promise<void> {
     const conflictPath = path.join(
       path.dirname(filePath),
       `.${path.basename(filePath)}.conflict-local-${Date.now()}-${randomUUID()}`,
     );
+    await this.assertStorageMutationBoundary(filePath, fence);
     try {
       await fs.rename(filePath, conflictPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      await this.restoreDisplacedFile(displacedPath, filePath);
+      await this.restoreDisplacedFile(displacedPath, filePath, fence);
       return;
     }
 
     const movedIdentity = await this.fileIdentity(conflictPath);
     if (this.sameFileIdentity(movedIdentity, publishedIdentity)) {
-      await this.restoreDisplacedFile(displacedPath, filePath);
+      await this.restoreDisplacedFile(displacedPath, filePath, fence);
       return;
     }
 
+    await this.assertStorageMutationBoundary(filePath, fence);
     try {
       await fs.link(conflictPath, filePath);
     } catch (error) {
@@ -1056,7 +1402,11 @@ export class MemoryStore {
     await fs.unlink(tmpPath);
   }
 
-  private async pruneRecoveryFiles(filePath: string, upcomingBytes = 0): Promise<void> {
+  private async pruneRecoveryFiles(
+    filePath: string,
+    upcomingBytes = 0,
+    fence: MemoryMutationFence = {},
+  ): Promise<void> {
     const directory = path.dirname(filePath);
     const escapedName = path.basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const uuidPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
@@ -1096,7 +1446,7 @@ export class MemoryStore {
           continue;
         }
         try {
-          await this.retireRecoveryFile(item.path, filePath);
+          await this.retireRecoveryFile(item.path, filePath, fence);
         } catch (retirementError) {
           void retirementError; // Preserve the current write even if old recovery retirement fails.
         }
@@ -1127,7 +1477,10 @@ export class MemoryStore {
           retainedBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch (unlinkError) { void unlinkError; /* recovery pruning is best effort */ }
+        try {
+          await this.assertStorageMutationBoundary(filePath, fence);
+          await fs.unlink(item.path);
+        } catch (unlinkError) { void unlinkError; /* recovery pruning is best effort */ }
       }
 
       const conflictNames = (await fs.readdir(directory)).filter((name) => conflictPattern.test(name));
@@ -1157,17 +1510,25 @@ export class MemoryStore {
           conflictBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch (unlinkError) { void unlinkError; /* conflict pruning is best effort */ }
+        try {
+          await this.assertStorageMutationBoundary(filePath, fence);
+          await fs.unlink(item.path);
+        } catch (unlinkError) { void unlinkError; /* conflict pruning is best effort */ }
       }
     } catch (pruneError) {
       void pruneError; // Retention cleanup must not turn a successful memory write into failure.
     }
   }
 
-  private async retireRecoveryFile(recoveryPath: string, filePath: string): Promise<void> {
+  private async retireRecoveryFile(
+    recoveryPath: string,
+    filePath: string,
+    fence: MemoryMutationFence,
+  ): Promise<void> {
     const retiredPath = this.retiredRecoveryPathFor(filePath);
     const snapshotPath = `${retiredPath}.tmp`;
     const snapshot = await fs.readFile(recoveryPath);
+    await this.assertStorageMutationBoundary(filePath, fence);
     const handle = await fs.open(snapshotPath, "wx", 0o600);
     try {
       await handle.writeFile(snapshot);
@@ -1175,15 +1536,23 @@ export class MemoryStore {
     } finally {
       await handle.close();
     }
+    await this.assertStorageMutationBoundary(filePath, fence);
     await fs.rename(snapshotPath, retiredPath);
+    await this.assertStorageMutationBoundary(filePath, fence);
     await fs.unlink(recoveryPath);
   }
 
-  private async preserveConflictFile(sourcePath: string, filePath: string, kind: string): Promise<string> {
+  private async preserveConflictFile(
+    sourcePath: string,
+    filePath: string,
+    kind: string,
+    fence: MemoryMutationFence,
+  ): Promise<string> {
     const conflictPath = path.join(
       path.dirname(filePath),
       `.${path.basename(filePath)}.conflict-${kind}-${Date.now()}-${randomUUID()}`,
     );
+    await this.assertStorageMutationBoundary(filePath, fence);
     await fs.copyFile(sourcePath, conflictPath);
     return conflictPath;
   }

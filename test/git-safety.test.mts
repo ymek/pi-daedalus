@@ -295,6 +295,7 @@ test("repository hooks enforce fast-forward main publication and generated check
   );
   assert.match(prePush, /refs\/heads\/main/);
   assert.match(prePush, /merge-base --is-ancestor/);
+  assert.match(prePush, /unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE/);
   assert.match(prePush, /npm test/);
   assert.match(preCommit, /git diff --cached --check/);
   assert.match(preCommit, /gitleaks protect --staged --redact/);

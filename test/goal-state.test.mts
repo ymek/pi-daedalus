@@ -9,9 +9,11 @@ import {
   artifactDigest,
   contentAddressedArtifact,
   createGoalDocument,
+  materializeGoalArtifact,
   readGoalChecklist,
   readGoalSnapshot,
   updateGoalFields,
+  withGoalMutationFence,
   writeNewGoal,
 } from "../extensions/goal/state.ts";
 
@@ -29,7 +31,7 @@ test("new goals require a stable owning Pi session", async () => {
   }
 });
 
-test("one repository permits only one active goal owner at a time", async () => {
+test("sessions own independent active goals and CAS revisions in one workspace", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "goal-session-scope-"));
   const firstSession = "/tmp/goal-session-first.jsonl";
   const secondSession = "/tmp/goal-session-second.jsonl";
@@ -39,24 +41,23 @@ test("one repository permits only one active goal owner at a time", async () => 
       goalStatePath(cwd, secondSession),
     );
     const first = await writeNewGoal(cwd, "First session goal", firstSession);
-    await assert.rejects(
-      writeNewGoal(cwd, "Second session goal", secondSession),
-      /already owns the active goal/,
-    );
+    const second = await writeNewGoal(cwd, "Second session goal", secondSession);
 
-    assert.equal(
-      (await readGoalSnapshot(cwd, firstSession)).originalRequest,
-      "First session goal",
-    );
     await updateGoalFields(cwd, first.revision, {
-      status: "paused",
-      last_reason: "explicit ownership handoff",
+      phase: "research",
+      last_reason: "first session only",
     }, firstSession);
-    await writeNewGoal(cwd, "Second session goal", secondSession);
-    assert.equal(
-      (await readGoalSnapshot(cwd, secondSession)).originalRequest,
-      "Second session goal",
-    );
+    await updateGoalFields(cwd, second.revision, {
+      phase: "plan",
+      last_reason: "second session only",
+    }, secondSession);
+
+    const firstCurrent = await readGoalSnapshot(cwd, firstSession);
+    const secondCurrent = await readGoalSnapshot(cwd, secondSession);
+    assert.equal(firstCurrent.originalRequest, "First session goal");
+    assert.equal(firstCurrent.phase, "research");
+    assert.equal(secondCurrent.originalRequest, "Second session goal");
+    assert.equal(secondCurrent.phase, "plan");
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -75,7 +76,6 @@ test("new goal persists original input and machine phase before work", async () 
     assert.equal(snapshot.fields.prompt_council, "optional");
     assert.equal(snapshot.fields.review_mode, "final-only");
     assert.equal(snapshot.fields.review_round, "0");
-    assert.equal(snapshot.fields.max_review_rounds, "3");
     assert.equal(snapshot.fields.double_check_started, "false");
     assert.match(snapshot.fields.original_request_sha256, /^[0-9a-f]{64}$/);
   } finally {
@@ -218,6 +218,66 @@ test("prompt artifacts are content addressed", async () => {
     assert.equal(contentAddressedArtifact(addressed, digest), true);
     await writeFile(addressed, "mutated bytes");
     assert.notEqual(await artifactDigest(addressed), digest);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("existing goal artifact bytes must match their content address", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-artifact-integrity-"));
+  try {
+    await writeNewGoal(cwd, "Verify artifacts", GOAL_SESSION);
+    const first = await materializeGoalArtifact(cwd, GOAL_SESSION, "proof", {
+      content: "verified bytes",
+    });
+    await writeFile(join(cwd, first.artifact), "different bytes");
+    await assert.rejects(
+      materializeGoalArtifact(cwd, GOAL_SESSION, "proof", {
+        content: "verified bytes",
+      }),
+      /does not match its content address/,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("retired goal fences stop lock-protected and artifact commits after awaits", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-retired-fence-"));
+  try {
+    const initial = await writeNewGoal(cwd, "Fence every commit", GOAL_SESSION);
+    let lockChecks = 0;
+    await assert.rejects(
+      withGoalMutationFence(
+        () => ++lockChecks < 2,
+        () =>
+          updateGoalFields(
+            cwd,
+            initial.revision,
+            { last_reason: "must not publish" },
+            GOAL_SESSION,
+          ),
+      ),
+      /fenced by a retired live session/,
+    );
+    assert.equal((await readGoalSnapshot(cwd, GOAL_SESSION)).revision, initial.revision);
+
+    let artifactChecks = 0;
+    await assert.rejects(
+      withGoalMutationFence(
+        () => ++artifactChecks < 2,
+        () =>
+          materializeGoalArtifact(cwd, GOAL_SESSION, "proof", {
+            content: "late bytes",
+          }),
+      ),
+      /fenced by a retired live session/,
+    );
+    const stateDir = join(cwd, ".pi", "goal", "sessions");
+    const files = await readFile(join(stateDir, "index.json"), "utf8").catch(
+      () => "",
+    );
+    assert.equal(files, "", "artifact publication must not create a durable receipt");
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

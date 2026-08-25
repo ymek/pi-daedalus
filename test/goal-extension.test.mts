@@ -14,6 +14,7 @@ import {
   enqueueTaskItem,
   readTaskLedger,
 } from "../extensions/shared/task-manager.ts";
+import { withFileLock } from "../extensions/shared/file-lock.ts";
 
 type HandlerMap = Record<string, (...args: unknown[]) => unknown>;
 
@@ -330,6 +331,11 @@ test("agent goal_start binds an explicit repository and creates one canonical go
     assert.equal(first.details.workspace, workspace);
     assert.equal(h.sent.length, 0, "tool creation must not recursively enqueue kickoff");
     assert.equal(h.entries[0]?.customType, "goal-workspace-binding");
+    assert.equal(
+      Object.hasOwn(h.entries[0]?.data as object, "liveSessionId"),
+      false,
+      "the process-local discriminator must not enter durable binding state",
+    );
 
     const path = goalSessionStatePath(workspace, "/tmp/pi-goal-session.jsonl");
     const fields = parseGoalFrontmatter(await readFile(path, "utf8"));
@@ -382,6 +388,47 @@ test("agent goal_start binds an explicit repository and creates one canonical go
       parseGoalFrontmatter(await readFile(path, "utf8")).status,
       "blocked",
     );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(repository, { recursive: true, force: true });
+  }
+});
+
+test("goal_start aborts while waiting to create and publishes neither state nor ambient binding", async () => {
+  const home = await mkdtemp(join(tmpdir(), "pi-goal-abort-home-"));
+  const repository = await mkdtemp(join(tmpdir(), "pi-goal-abort-repo-"));
+  execFileSync("git", ["init", "--quiet"], { cwd: repository });
+  try {
+    const h = harness();
+    const ctx = context(home);
+    const controller = new AbortController();
+    const statePath = goalSessionStatePath(repository, "/tmp/pi-goal-session.jsonl");
+    const lockPath = join(dirname(statePath), ".runtime.lock");
+    let creating!: Promise<unknown>;
+    await withFileLock(lockPath, async () => {
+      creating = Promise.resolve(
+        h.tools.goal_start.execute(
+          "goal-start-abort",
+          {
+            directive: "Never publish this cancelled goal",
+            requestId: "request-abort",
+            workspace: repository,
+          },
+          controller.signal,
+          undefined,
+          ctx,
+        ),
+      );
+      // The held lock makes cancellation settle before this test reaches its
+      // assertion; attach a handler now so Node does not report that expected
+      // cancellation as an unhandled rejection.
+      void creating.catch(() => undefined);
+      await new Promise((resolve) => setImmediate(resolve));
+      controller.abort();
+    });
+    await assert.rejects(creating, /fenced|retired|cancelled/i);
+    await assert.rejects(readFile(statePath, "utf8"), /ENOENT/);
+    assert.equal(h.entries.length, 0);
   } finally {
     await rm(home, { recursive: true, force: true });
     await rm(repository, { recursive: true, force: true });
@@ -516,7 +563,10 @@ test("agent goal_start serializes identical and conflicting concurrent requests"
       [false, true],
     );
 
-    await h.commands.goal.handler("clear", context(home));
+    await h.commands.goal.handler("clear", {
+      ...ctx,
+      sessionManager: ctx.sessionManager,
+    });
     const conflict = await Promise.allSettled([
       h.tools.goal_start.execute(
         "conflict-a",
@@ -582,7 +632,7 @@ test("agent goal_start serializes cross-repository binding for one session", asy
   }
 });
 
-test("a second evidence-free settled turn blocks instead of queuing again", async () => {
+test("a second evidence-free settled turn pauses continuation without terminally blocking the goal", async () => {
   await withState(activeState(), async (cwd, path) => {
     const h = harness();
     const ctx = context(cwd);
@@ -594,7 +644,11 @@ test("a second evidence-free settled turn blocks instead of queuing again", asyn
     assert.match(h.sent[0]?.message ?? "", /Second condition line\./);
     const state = await readFile(path, "utf8");
     assert.equal(parseGoalFrontmatter(state).iteration, "2");
-    assert.equal(parseGoalFrontmatter(state).status, "blocked");
+    assert.equal(parseGoalFrontmatter(state).status, "active");
+    assert.match(
+      parseGoalFrontmatter(state).last_reason ?? "",
+      /paused after one evidence-free increment/i,
+    );
     assert.equal(
       parseGoalFrontmatter(state).conversation_id,
       "/tmp/pi-goal-session.jsonl",
@@ -645,6 +699,113 @@ test("duplicate settled delivery for one leaf queues only once", async () => {
   });
 });
 
+test("settled delivery after shutdown cannot recreate a continuation queue or mutate the goal", async () => {
+  await withState(activeState(), async (cwd, path) => {
+    const h = harness();
+    const ctx = context(
+      cwd,
+      [],
+      "/tmp/pi-goal-session.jsonl",
+      () => "leaf-after-shutdown",
+    );
+    const before = await readFile(path, "utf8");
+
+    await h.handlers.session_shutdown({}, ctx);
+    await h.handlers.agent_settled({}, ctx);
+
+    assert.equal(h.sent.length, 0);
+    assert.equal(await readFile(path, "utf8"), before);
+  });
+});
+
+test("shutdown during the settled continuation read fences every later mutation and send", async () => {
+  await withState(activeState(), async (cwd, path) => {
+    const h = harness();
+    const ctx = context(
+      cwd,
+      [],
+      "/tmp/pi-goal-session.jsonl",
+      () => "leaf-shutdown-during-read",
+    );
+    const before = await readFile(path, "utf8");
+
+    const settling = Promise.resolve(h.handlers.agent_settled({}, ctx));
+    await h.handlers.session_shutdown({}, ctx);
+    await settling;
+
+    assert.equal(h.sent.length, 0);
+    assert.equal(await readFile(path, "utf8"), before);
+  });
+});
+
+test("multiplexed settled continuation remains live for its session", async () => {
+  await withState(
+    activeState({ conversationId: "/tmp/goal-multiplex-a.jsonl" }),
+    async (cwd, path) => {
+      const handlers: HandlerMap = {};
+      const messages: Array<{ recipient: string; message: string }> = [];
+      let foreground = "";
+      goalExtension({
+        registerCommand() {},
+        registerTool() {},
+        on(name: string, handler: HandlerMap[string]) {
+          handlers[name] = handler;
+        },
+        appendEntry() {},
+        events: {
+          emit() {},
+          on() {
+            return () => undefined;
+          },
+        },
+        sendUserMessage(message: string) {
+          assert.ok(foreground, "ambient delivery needs a foreground recipient");
+          messages.push({ recipient: foreground, message });
+        },
+      } as never);
+
+      const managerFor = (label: string, sessionFile: string) => ({
+        getSessionFile: () => sessionFile,
+        getSessionId: () => `goal-multiplex-${label}`,
+        getEntries: () => [],
+        getLeafId: () => `leaf-${label}`,
+      });
+      const managerA = managerFor("a", "/tmp/goal-multiplex-a.jsonl");
+      const managerB = managerFor("b", "/tmp/goal-multiplex-b.jsonl");
+      const ctxA = {
+        ...context(cwd, [], "/tmp/goal-multiplex-a.jsonl"),
+        sessionManager: managerA,
+      };
+      const ctxB = {
+        ...context(cwd, [], "/tmp/goal-multiplex-b.jsonl"),
+        sessionManager: managerB,
+      };
+
+      foreground = "a";
+      await handlers.session_start({}, ctxA);
+      foreground = "b";
+      await handlers.session_start({}, ctxB);
+      await handlers.agent_settled({}, ctxA);
+
+      assert.equal(messages.length, 1);
+      assert.equal(messages[0]?.recipient, "b");
+      assert.match(messages[0]?.message ?? "", /goal iteration 2\/4/);
+      const advanced = parseGoalFrontmatter(await readFile(path, "utf8"));
+      assert.equal(advanced.iteration, "2");
+      assert.equal(advanced.last_continuation_leaf, "leaf-a");
+
+      await handlers.session_shutdown({}, ctxB);
+      foreground = "a";
+      await handlers.agent_settled({}, ctxA);
+
+      assert.equal(messages.length, 1);
+      const resumed = parseGoalFrontmatter(await readFile(path, "utf8"));
+      assert.equal(resumed.iteration, "2");
+      assert.equal(resumed.last_continuation_leaf, "leaf-a");
+    },
+  );
+});
+
 test("a persisted continuation marker blocks replay after reload", async () => {
   await withState(
     activeState().replace(
@@ -666,7 +827,7 @@ test("a persisted continuation marker blocks replay after reload", async () => {
   );
 });
 
-test("queue failure rolls back iteration and continuation marker", async () => {
+test("queue failure rolls back continuation state and remains retryable", async () => {
   await withState(activeState(), async (cwd, path) => {
     const handlers: HandlerMap = {};
     const commands: Harness["commands"] = {};
@@ -700,9 +861,9 @@ test("queue failure rolls back iteration and continuation marker", async () => {
       await handlers.agent_settled({}, ctx);
     });
     const fields = parseGoalFrontmatter(await readFile(path, "utf8"));
-    assert.equal(fields.iteration, "2");
-    assert.equal(fields.last_continuation_leaf, "leaf-fail");
-    assert.equal(fields.status, "blocked");
+    assert.equal(fields.iteration, "1");
+    assert.equal(fields.last_continuation_leaf, "");
+    assert.equal(fields.status, "active");
     assert.match(notices.join("\n"), /continuation failed|queue unavailable/);
   });
 });
@@ -717,7 +878,7 @@ test("CRLF state preserves its line endings and advances", async () => {
   });
 });
 
-test("budget exhaustion is terminal and does not queue a follow-up", async () => {
+test("budget exhaustion waits for explicit renewal and does not queue a follow-up", async () => {
   await withState(activeState({ iteration: 3, max: 3 }), async (cwd, path) => {
     const notices: string[] = [];
     const h = harness();
@@ -729,6 +890,28 @@ test("budget exhaustion is terminal and does not queue a follow-up", async () =>
     assert.match(notices[0] ?? "", /iteration budget reached/);
   });
 });
+
+for (const status of ["paused", "blocked", "budget"] as const)
+  test(`/goal resume renews ${status} continuation state without weakening proof gates`, async () => {
+    await withState(
+      activeState({ iteration: 3, max: 3 })
+        .replace("status: active", `status: ${status}`)
+        .replace('last_continuation_leaf: ""', 'last_continuation_leaf: "stale-leaf"')
+        .replace("stall_count: 0", "stall_count: 2"),
+      async (cwd, path) => {
+        const h = harness();
+        const ctx = context(cwd);
+        await h.commands.goal.handler("resume", ctx);
+        const fields = parseGoalFrontmatter(await readFile(path, "utf8"));
+        assert.equal(fields.status, "active");
+        assert.equal(fields.iteration, "1");
+        assert.equal(fields.stall_count, "0");
+        assert.equal(fields.last_continuation_leaf, "");
+        assert.equal(fields.phase, "execute");
+        assert.equal(fields.plan_approved, "true");
+      },
+    );
+  });
 
 test("new interactive instructions join the active goal without pausing it", async () => {
   await withState(activeState(), async (cwd, path) => {

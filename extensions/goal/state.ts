@@ -1,12 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   extractGoalSection,
   goalSessionStatePath,
   goalStatePath,
-  goalRootPath,
   parseGoalFrontmatter,
   replaceGoalField,
 } from "../shared/continuation.ts";
@@ -79,6 +79,8 @@ export type GoalLane = {
   promptDigest?: string;
   handoffArtifact?: string;
   acceptedRevision?: number;
+  nativeReceiptStatus?: "started" | "attention" | "complete" | "failed";
+  nativeReceiptEventKey?: string;
   eventKeys: string[];
 };
 
@@ -123,6 +125,25 @@ export type GoalContract = {
 };
 
 const FRONTMATTER_VERSION = 2;
+const mutationFences = new AsyncLocalStorage<() => boolean>();
+
+/**
+ * Bind every state-file commit in an asynchronous goal operation to its live
+ * session lease. Callers that do not install a fence retain the public
+ * durability API's existing behavior.
+ */
+export function withGoalMutationFence<T>(
+  mutationAllowed: () => boolean,
+  work: () => Promise<T>,
+): Promise<T> {
+  return mutationFences.run(mutationAllowed, work);
+}
+
+function activeMutationFence(
+  mutationAllowed?: () => boolean,
+): (() => boolean) | undefined {
+  return mutationAllowed ?? mutationFences.getStore();
+}
 
 export function sha256(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
@@ -143,66 +164,7 @@ export function createGoalDocument(
 ): string {
   const original = directive.trim();
   if (!original) throw new Error("A non-empty goal directive is required.");
-  return `---\nstate_version: ${FRONTMATTER_VERSION}\nrevision: 1\nstatus: "active"\nphase: "intake"\niteration: 1\nmax_iterations: 25\nstall_count: 0\nconversation_id: ""\ncreation_request_id: ""\nworkspace_root: ""\nlast_continuation_leaf: ""\nsource_revision: 0\nvalidated_revision: -1\nreviewed_revision: -1\ndouble_checked_revision: -1\nchecklist_revision: 0\nplan_approved: false\nprompt_council: "optional"\nreview_mode: "final-only"\nreview_round: 0\nmax_review_rounds: 3\ndouble_check_started: false\nunresolved_critical: 0\noriginal_request_sha256: "${sha256(original)}"\nlast_gate: "start"\nstarted_at: ${quote(now)}\nupdated_at: ${quote(now)}\nlast_verdict: "not_yet"\nlast_reason: "intake contract must be completed and gated"\n---\n\n# Goal\n\n## Original request\n\n${original}\n\n## Condition\n\nDefine one observable end state.\n\n## Verification\n\nDefine exact commands or artifacts that prove the condition.\n\n## Constraints\n\nRecord safety, compatibility, and non-regression boundaries.\n\n## Boundaries\n\nRecord files, packages, systems, and protected state in scope.\n\n## Blocked stop\n\nStop with the exact unlock rather than weakening a safety or evidence requirement.\n\n## Progress\n\n- intake: original directive persisted before the first model turn.\n`;
-}
-
-export type RepositoryGoalOwner = {
-  session: string;
-  path: string;
-  startedAt: string;
-};
-
-/**
- * Select the one active mutation owner for a repository. Session-scoped state
- * remains independent for history, but two active sessions may not drive the
- * same checkout concurrently.
- */
-export async function repositoryGoalOwner(
-  cwd: string,
-): Promise<RepositoryGoalOwner | undefined> {
-  const goalRoot = goalRootPath(cwd);
-  const candidates: RepositoryGoalOwner[] = [];
-  const collect = async (path: string): Promise<void> => {
-    try {
-      const fields = parseGoalFrontmatter(await readFile(path, "utf8"));
-      if (fields.status !== "active" || !fields.conversation_id) return;
-      candidates.push({
-        session: fields.conversation_id,
-        path,
-        startedAt: fields.started_at ?? "",
-      });
-    } catch {
-      // Missing, partially migrated, and malformed state cannot acquire ownership.
-    }
-  };
-  try {
-    const sessions = await readdir(join(goalRoot, "sessions"), {
-      withFileTypes: true,
-    });
-    await Promise.all(
-      sessions
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => collect(join(goalRoot, "sessions", entry.name, "state.md"))),
-    );
-  } catch {
-    // No session-scoped goals exist yet.
-  }
-  return candidates.sort(
-    (left, right) =>
-      left.startedAt.localeCompare(right.startedAt) ||
-      left.path.localeCompare(right.path),
-  )[0];
-}
-
-export async function assertRepositoryGoalOwner(
-  cwd: string,
-  currentSession: string,
-): Promise<void> {
-  const owner = await repositoryGoalOwner(cwd);
-  if (owner && owner.session !== currentSession)
-    throw new Error(
-      "Another Pi session already owns the active goal for this repository. Pause or finish it before resuming mutation here.",
-    );
+  return `---\nstate_version: ${FRONTMATTER_VERSION}\nrevision: 1\nstatus: "active"\nphase: "intake"\niteration: 1\nmax_iterations: 25\nstall_count: 0\nconversation_id: ""\ncreation_request_id: ""\nworkspace_root: ""\nlast_continuation_leaf: ""\nsource_revision: 0\nvalidated_revision: -1\nreviewed_revision: -1\ndouble_checked_revision: -1\nchecklist_revision: 0\nplan_approved: false\nprompt_council: "optional"\nreview_mode: "final-only"\nreview_round: 0\ndouble_check_started: false\nunresolved_critical: 0\noriginal_request_sha256: "${sha256(original)}"\nlast_gate: "start"\nstarted_at: ${quote(now)}\nupdated_at: ${quote(now)}\nlast_verdict: "not_yet"\nlast_reason: "intake contract must be completed and gated"\n---\n\n# Goal\n\n## Original request\n\n${original}\n\n## Condition\n\nDefine one observable end state.\n\n## Verification\n\nDefine exact commands or artifacts that prove the condition.\n\n## Constraints\n\nRecord safety, compatibility, and non-regression boundaries.\n\n## Boundaries\n\nRecord files, packages, systems, and protected state in scope.\n\n## Blocked stop\n\nStop with the exact unlock rather than weakening a safety or evidence requirement.\n\n## Progress\n\n- intake: original directive persisted before the first model turn.\n`;
 }
 
 async function withGoalLock<T>(
@@ -210,16 +172,52 @@ async function withGoalLock<T>(
   currentSession: string,
   work: () => Promise<T>,
 ): Promise<T> {
+  const fence = activeMutationFence();
+  if (fence && !fence())
+    throw new Error("Goal mutation fenced by a retired live session.");
   const statePath = goalSessionStatePath(cwd, currentSession);
   const lock = join(dirname(statePath), ".runtime.lock");
-  return withFileLock(lock, work);
+  return withFileLock(lock, async () => {
+    if (fence && !fence())
+      throw new Error("Goal mutation fenced by a retired live session.");
+    return work();
+  });
 }
 
-async function atomicWrite(path: string, content: string): Promise<void> {
+async function atomicWrite(
+  path: string,
+  content: string,
+  mutationAllowed?: () => boolean,
+  beforeRename?: () => Promise<void> | void,
+): Promise<void> {
+  const fence = activeMutationFence(mutationAllowed);
+  if (fence && !fence())
+    throw new Error("Goal mutation fenced by a retired live session.");
   await mkdir(dirname(path), { recursive: true });
+  if (fence && !fence())
+    throw new Error("Goal mutation fenced by a retired live session.");
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporary, content, { encoding: "utf8", mode: 0o600 });
-  await rename(temporary, path);
+  try {
+    if (fence && !fence())
+      throw new Error("Goal mutation fenced by a retired live session.");
+    // This is the last practical source-proof boundary before publication.
+    // A hostile same-UID process swapping an exact path within rename(2) is
+    // outside this cooperative editor/Git race model.
+    await beforeRename?.();
+    if (fence && !fence())
+      throw new Error("Goal mutation fenced by a retired live session.");
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+  try {
+    await rename(temporary, path);
+  } finally {
+    // After a successful rename the source no longer exists; after a failed
+    // rename this removes only our uniquely named unpublished staging file.
+    await rm(temporary, { force: true });
+  }
 }
 
 export async function createOrReadGoal(
@@ -236,18 +234,12 @@ export async function createOrReadGoal(
     throw new Error("A stable Pi session identity is required to create a goal.");
   const value = directive.trim();
   if (!value) throw new Error("A non-empty goal directive is required.");
-  const repositoryLock = join(
-    goalRootPath(cwd),
-    ".repository-goal.lock",
-  );
-  return withFileLock(repositoryLock, () =>
-    withGoalLock(cwd, currentSession, async () => {
-      await assertRepositoryGoalOwner(cwd, currentSession);
-      const path = goalSessionStatePath(cwd, currentSession);
-      const resetProjections =
-        existsSync(path) ||
-        existsSync(goalChecklistPath(cwd, currentSession)) ||
-        existsSync(goalInboxPath(cwd, currentSession));
+  return withGoalLock(cwd, currentSession, async () => {
+    const path = goalSessionStatePath(cwd, currentSession);
+    const resetProjections =
+      existsSync(path) ||
+      existsSync(goalChecklistPath(cwd, currentSession)) ||
+      existsSync(goalInboxPath(cwd, currentSession));
     if (existsSync(path)) {
       const existing = await readGoalSnapshot(cwd, currentSession);
       if (!["achieved", "cleared", "impossible"].includes(existing.status)) {
@@ -297,12 +289,11 @@ export async function createOrReadGoal(
         );
       }
       await atomicWrite(path, document);
-      return {
-        snapshot: await readGoalSnapshot(cwd, currentSession),
-        created: true,
-      };
-    }),
-  );
+    return {
+      snapshot: await readGoalSnapshot(cwd, currentSession),
+      created: true,
+    };
+  });
 }
 
 export async function writeNewGoal(
@@ -314,7 +305,7 @@ export async function writeNewGoal(
   return (
     await createOrReadGoal(cwd, directive, currentSession, {
       ...metadata,
-      allowReplaceOwned: true,
+      allowReplaceOwned: false,
     })
   ).snapshot;
 }
@@ -401,9 +392,14 @@ export async function updateGoalFields(
   expectedRevision: number,
   patch: Record<string, string | number | boolean>,
   currentSession: string,
+  mutationAllowed?: () => boolean,
+  beforeCommit?: () => Promise<void> | void,
 ): Promise<GoalSnapshot> {
   return withGoalLock(cwd, currentSession, async () => {
     const snapshot = await readGoalSnapshot(cwd, currentSession);
+    const fence = activeMutationFence(mutationAllowed);
+    if (fence && !fence())
+      throw new Error("Goal mutation fenced by a retired live session.");
     if (snapshot.revision !== expectedRevision)
       throw new Error(
         `Stale goal revision: expected ${expectedRevision}, current ${snapshot.revision}.`,
@@ -417,7 +413,7 @@ export async function updateGoalFields(
       );
     next = replaceGoalField(next, "revision", snapshot.revision + 1);
     next = replaceGoalField(next, "updated_at", new Date().toISOString());
-    await atomicWrite(snapshot.path, next);
+    await atomicWrite(snapshot.path, next, fence, beforeCommit);
     return readGoalSnapshot(cwd, currentSession);
   });
 }
@@ -527,6 +523,7 @@ export async function achieveGoalAtomically(
   currentSession: string,
   expectedRevision: number,
   summary: string,
+  options: { beforeCommit?: () => Promise<void> | void } = {},
 ): Promise<GoalSnapshot> {
   return withGoalLock(cwd, currentSession, async () => {
     const snapshot = await readGoalSnapshot(cwd, currentSession);
@@ -585,7 +582,7 @@ export async function achieveGoalAtomically(
       next = replaceGoalField(next, key, value);
     next = replaceGoalField(next, "revision", snapshot.revision + 1);
     next = replaceGoalField(next, "updated_at", new Date().toISOString());
-    await atomicWrite(snapshot.path, next);
+    await atomicWrite(snapshot.path, next, undefined, options.beforeCommit);
     return readGoalSnapshot(cwd, currentSession);
   });
 }
@@ -627,8 +624,15 @@ export async function updateGoalChecklist(
   expectedRevision: number,
   update: (current: GoalChecklist) => GoalChecklist,
   currentSession: string,
+  options: {
+    mutationAllowed?: () => boolean;
+    beforeCommit?: () => Promise<void> | void;
+  } = {},
 ): Promise<GoalChecklist> {
   return withGoalLock(cwd, currentSession, async () => {
+    const fence = activeMutationFence(options.mutationAllowed);
+    if (fence && !fence())
+      throw new Error("Goal mutation fenced by a retired live session.");
     const snapshot = await readGoalSnapshot(cwd, currentSession);
     if (!new Set<GoalStatus>(["active", "paused"]).has(snapshot.status))
       throw new Error(
@@ -647,6 +651,8 @@ export async function updateGoalChecklist(
     await atomicWrite(
       goalChecklistPath(cwd, currentSession),
       `${JSON.stringify(next, null, 2)}\n`,
+      fence,
+      options.beforeCommit,
     );
     return next;
   });
@@ -659,6 +665,10 @@ export async function appendGoalTasks(
     Pick<GoalTask, "id" | "text" | "priority" | "source" | "allowedPaths">
   >,
   currentSession: string,
+  options: {
+    mutationAllowed?: () => boolean;
+    beforeCommit?: () => Promise<void> | void;
+  } = {},
 ): Promise<GoalChecklist> {
   return updateGoalChecklist(cwd, expectedRevision, (current) => {
     const known = new Map(current.items.map((item) => [item.id, item]));
@@ -694,7 +704,7 @@ export async function appendGoalTasks(
       items: [...known.values()],
       lanes: current.lanes,
     };
-  }, currentSession);
+  }, currentSession, options);
 }
 
 export async function artifactDigest(path: string): Promise<string> {
@@ -703,4 +713,76 @@ export async function artifactDigest(path: string): Promise<string> {
 
 export function contentAddressedArtifact(path: string, digest: string): boolean {
   return path.includes(digest);
+}
+
+/** Materialize caller-supplied evidence as immutable, session-local bytes. */
+export async function materializeGoalArtifact(
+  cwd: string,
+  currentSession: string,
+  kind: string,
+  supplied: { content?: string; artifact?: string },
+): Promise<{ artifact: string; digest: string }> {
+  const fence = activeMutationFence();
+  const requireLive = (): void => {
+    if (fence && !fence())
+      throw new Error("Goal mutation fenced by a retired live session.");
+  };
+  requireLive();
+  if (supplied.content === undefined && !supplied.artifact)
+    throw new Error("Evidence content or artifact is required.");
+  const workspace = realpathSync(cwd);
+  let bytes: Buffer;
+  if (supplied.content !== undefined) {
+    bytes = Buffer.from(supplied.content, "utf8");
+  } else {
+    const candidate = resolve(cwd, supplied.artifact!);
+    if (candidate !== workspace && !candidate.startsWith(`${workspace}${sep}`))
+      throw new Error("Supplied artifact must be inside the workspace.");
+    if (!existsSync(candidate) || lstatSync(candidate).isSymbolicLink())
+      throw new Error("Supplied artifact must be a readable non-symlink file.");
+    const canonical = realpathSync(candidate);
+    if (canonical !== workspace && !canonical.startsWith(`${workspace}${sep}`))
+      throw new Error("Supplied artifact escapes the canonical workspace.");
+    bytes = await readFile(canonical);
+    requireLive();
+  }
+  const digest = sha256(bytes);
+  const artifactRoot = join(dirname(goalStatePath(cwd, currentSession)), "artifacts");
+  await mkdir(artifactRoot, { recursive: true });
+  requireLive();
+  const safeKind = kind.replace(/[^A-Za-z0-9._-]/g, "-") || "evidence";
+  const target = join(artifactRoot, `${safeKind}-${digest}.md`);
+  const verifyExistingTarget = async (): Promise<boolean> => {
+    if (!existsSync(target)) return false;
+    if (lstatSync(target).isSymbolicLink())
+      throw new Error("Goal artifact target must not be a symbolic link.");
+    const existing = await readFile(target);
+    requireLive();
+    return sha256(existing) === digest;
+  };
+  if (!existsSync(target)) {
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, bytes, { flag: "wx" });
+      requireLive();
+      try {
+        // link(2) publishes without replacing a competing content-addressed
+        // target. Unlike rename, it cannot overwrite bytes we did not stage.
+        await link(temporary, target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (!(await verifyExistingTarget()))
+          throw new Error("Existing goal artifact does not match its content address.");
+      }
+      requireLive();
+    } catch (error) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
+    await rm(temporary, { force: true });
+  } else if (!(await verifyExistingTarget())) {
+    throw new Error("Existing goal artifact does not match its content address.");
+  }
+  requireLive();
+  return { artifact: relative(cwd, target), digest };
 }

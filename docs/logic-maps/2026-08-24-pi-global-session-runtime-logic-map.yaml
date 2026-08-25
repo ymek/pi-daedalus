@@ -1,0 +1,76 @@
+schema_version: 1
+template_id: event_driven_logic_map.v1
+title: pi-global-session-runtime-logic
+owner: Codex
+date: "2026-08-24"
+status: approved
+system: PI Global runtime
+source_plan: docs/plans/2026-08-24-pi-global-session-runtime-repair.yaml
+source_spec_sheet: docs/specs/2026-08-24-pi-global-session-runtime-spec.md
+objective:
+  restated: Define exact session lifecycle and proof transitions without workflow-only hard stops.
+scope:
+  in_scope: [controller, conductor, goal, developer board, model router, Hermes memory, setup reconciler]
+  out_of_scope: [destructive Git authorization, external publication authorization, cache deletion]
+event_inputs:
+  external_events:
+    - { name: session_event, source: PI host, payload_shape: stable session context plus event }
+    - { name: native_event, source: pi-subagents, payload_shape: run identity plus lifecycle data }
+  internal_events:
+    - { name: developer_state_changed, source: PI extensions, payload_shape: sessionId workspace source reason }
+state_model:
+  states: [idle, active, attention, validating, complete, failed]
+  initial_state: idle
+  terminal_states: [complete, failed]
+transitions:
+  - id: T1
+    from_state: idle
+    trigger_event: session_start
+    guard_conditions: [stable session identity]
+    transformations: [register scoped context]
+    to_state: active
+    outputs: [session status]
+    side_effects: [none]
+    failure_paths:
+      - { failure: missing identity, handling: visible non-mutating error, resulting_state: idle }
+  - id: T2
+    from_state: active
+    trigger_event: tool_result
+    guard_conditions: [matching session workspace and tool call]
+    transformations: [compare source fingerprint and invalidate stale evidence]
+    to_state: active
+    outputs: [updated proof state]
+    side_effects: [session-owned atomic write]
+    failure_paths:
+      - { failure: fingerprint unavailable, handling: retryable attention without invented change, resulting_state: attention }
+  - id: T3
+    from_state: active
+    trigger_event: session_shutdown
+    guard_conditions: [matching session]
+    transformations: [remove only matching volatile state]
+    to_state: idle
+    outputs: [own UI teardown]
+    side_effects: [none]
+    failure_paths: []
+actual_event_paths:
+  - session_start -> scoped command/tool events -> current proof -> complete -> scoped shutdown
+all_possible_event_paths:
+  - concurrent session starts and interleaved events remain independent
+  - late native event is matched by durable run ownership or ignored
+  - recoverable prerequisite repeats without terminal blocking
+invariants:
+  preconditions: [mutable state has a stable owner]
+  postconditions: [only owner-scoped state changes]
+  must_never_happen: [one session clears another, stale source passes, arbitrary script-name denial]
+risk_review:
+  user_behavior_breaks: [session switching and closing]
+  production_traffic_breaks: [unbounded maps and event storms]
+  weird_data_breaks: [duplicate IDs and malformed native payloads]
+  concurrency_time_order_breaks: [late completion after failure, shutdown during another run, setup rollback race]
+validation:
+  tests_required: [two-session interleaving, shutdown isolation, duplicate tool IDs, cross-session source invalidation, setup transaction fencing, Hermes project isolation]
+  observability_required: [session-scoped status and actionable retry reasons]
+cleanup_requirements:
+  remove_dead_code: true
+  remove_dead_or_unsafe_compatibility_paths: true
+  update_related_files: [implementation, tests, runtime documentation, generated checksums]

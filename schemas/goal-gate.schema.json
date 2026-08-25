@@ -4,7 +4,7 @@
   "title": "Pi Goal Gate Input v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["action", "summary", "expectedRevision"],
+  "required": ["action", "summary"],
   "properties": {
     "action": { "enum": ["contract_ready", "research_ready", "prompts_ready", "plan_ready", "increment_complete", "execution_complete", "validation_passed", "review_passed", "double_check_passed", "add_tasks", "accept_directive", "revise_task_prompt", "achieved", "blocked", "impossible", "budget"] },
     "summary": { "type": "string", "minLength": 1 },
@@ -69,6 +69,7 @@
           "command": { "type": "string" },
           "exitCode": { "type": "integer" },
           "artifact": { "type": "string" },
+          "content": { "type": "string", "minLength": 1 },
           "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "reviewer": { "type": "string" },
           "runId": { "type": "string" }

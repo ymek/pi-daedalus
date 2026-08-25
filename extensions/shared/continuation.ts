@@ -182,12 +182,94 @@ export function sessionIdentity(ctx: ExtensionContext): string {
   return id ?? "";
 }
 
+const liveSessionIdentities = new WeakMap<object, string>();
+const liveSessionCapabilities = new WeakMap<object, object>();
+const liveSessionCapabilityIdentities = new WeakMap<object, string>();
+const liveSessionCapabilityManagers = new WeakMap<object, object>();
+const retiredLiveSessionCapabilities = new WeakSet<object>();
+let nextLiveSessionIdentity = 0;
+
+/** Process-local identity for one live session-manager instance. */
+export function liveSessionIdentity(ctx: ExtensionContext): string {
+  const manager = ctx.sessionManager as object;
+  const current = liveSessionIdentities.get(manager);
+  if (current) return current;
+  const created = `live-session-${++nextLiveSessionIdentity}`;
+  liveSessionIdentities.set(manager, created);
+  return created;
+}
+
+function createLiveSessionCapability(ctx: ExtensionContext): object {
+  const manager = ctx.sessionManager as object;
+  const created = Object.freeze(Object.create(null)) as object;
+  liveSessionCapabilities.set(manager, created);
+  liveSessionCapabilityIdentities.set(created, liveSessionIdentity(ctx));
+  liveSessionCapabilityManagers.set(created, manager);
+  return created;
+}
+
+/**
+ * Register a capability only at the host's explicit session-start boundary.
+ * Reusing a manager object for a later host session is supported, but a late
+ * callback cannot reactivate its retired capability by merely asking for one.
+ */
+export function activateLiveSessionCapability(ctx: ExtensionContext): object {
+  const manager = ctx.sessionManager as object;
+  const current = liveSessionCapabilities.get(manager);
+  if (current && !retiredLiveSessionCapabilities.has(current)) return current;
+  return createLiveSessionCapability(ctx);
+}
+
+/** Unforgeable process-local proof that an event came from one live manager. */
+export function liveSessionCapability(ctx: ExtensionContext): object {
+  const manager = ctx.sessionManager as object;
+  const current = liveSessionCapabilities.get(manager);
+  if (current && !retiredLiveSessionCapabilities.has(current)) return current;
+  if (current)
+    throw new Error("The live session capability has already been retired.");
+  // Compatibility for command/tool entry points invoked before a host emits its
+  // first session_start. Once shutdown has occurred, only the explicit
+  // activation function above may establish a new capability.
+  return createLiveSessionCapability(ctx);
+}
+
+/** Verify a live event discriminator without treating it as durable authority. */
+export function authenticatesLiveSessionCapability(
+  identity: string,
+  capability: unknown,
+): boolean {
+  return (
+    typeof capability === "object" &&
+    capability !== null &&
+    liveSessionCapabilityIdentities.get(capability) === identity &&
+    !retiredLiveSessionCapabilities.has(capability) &&
+    liveSessionCapabilities.get(liveSessionCapabilityManagers.get(capability)!) ===
+      capability
+  );
+}
+
+/** Capture a lease whose validity can be checked after arbitrary awaits. */
+export function liveSessionFence(ctx: ExtensionContext): () => boolean {
+  const identity = liveSessionIdentity(ctx);
+  const capability = liveSessionCapability(ctx);
+  return () => authenticatesLiveSessionCapability(identity, capability);
+}
+
+/** Fence late live-routing work after this manager has shut down. */
+export function retireLiveSessionCapability(ctx: ExtensionContext): void {
+  const manager = ctx.sessionManager as object;
+  const capability = liveSessionCapabilities.get(manager);
+  if (capability) retiredLiveSessionCapabilities.add(capability);
+}
+
 export const GOAL_WORKSPACE_BOUND_EVENT = "goal:workspace-bound";
 export const CONDUCTOR_NATIVE_RECEIPT_EVENT = "conductor:native-receipt";
 
 export type GoalWorkspaceBindingRecord = {
   version: 1;
   sessionId: string;
+  liveSessionId?: string;
+  liveSessionCapability?: object;
   workspace: string;
   requestId: string;
 };

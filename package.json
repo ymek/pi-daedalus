@@ -59,17 +59,18 @@
       "./prompts"
     ],
     "extensions": [
+      "./extensions/setup-reconciler/index.ts",
       "./extensions/git-safety/index.ts",
       "./extensions/goal/index.ts",
       "./extensions/engineering-controller/index.ts",
-      "./extensions/conductor/index.ts",
       "./extensions/developer-board/index.ts",
       "./extensions/subagent-model-randomizer/index.ts",
       "./node_modules/pi-web-access/index.ts",
       "./node_modules/pi-subagents/index.ts",
       "./node_modules/@juicesharp/rpiv-ask-user-question/index.ts",
       "./node_modules/pi-lens/dist/index.js",
-      "./node_modules/pi-hermes-memory/src/index.ts"
+      "./node_modules/pi-hermes-memory/src/index.ts",
+      "./extensions/conductor/index.ts"
     ]
   },
   "scripts": {
@@ -88,6 +89,11 @@
     "validate:release": "node scripts/verify-release-topology.mjs",
     "validate:all": "node scripts/validate-package.mjs && node scripts/generate-catalog.mjs --check && node scripts/generate-inventory.mjs --check && node scripts/validate-policy.mjs && node scripts/run-static-evals.mjs && node scripts/test-controller-static.mjs && node scripts/test-runtime-discovery.mjs && node scripts/test-portable-runtime.mjs && node scripts/generate-checksums.mjs --check",
     "test:clean-install": "node scripts/test-clean-install.mjs"
+  },
+  "allowScripts": {
+    "@google/genai@1.52.0": true,
+    "better-sqlite3@13.0.3": true,
+    "protobufjs@7.6.5": true
   },
   "dependencies": {
     "@juicesharp/rpiv-ask-user-question": "2.7.0",

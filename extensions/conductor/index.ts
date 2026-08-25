@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import type {
   ExtensionAPI,
@@ -7,7 +7,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
-import { transitionGoalPause } from "../goal/index.ts";
+import {
+  runDevelopCommand,
+  transitionGoalPause,
+  type GoalOperationFence,
+} from "../goal/index.ts";
 import {
   appendGoalTasks,
   artifactDigest,
@@ -15,22 +19,23 @@ import {
   readGoalSnapshot,
   updateGoalChecklist,
   updateGoalFields,
+  withGoalMutationFence,
+  type GoalLane,
 } from "../goal/state.ts";
 import {
+  authenticatesLiveSessionCapability,
   CONDUCTOR_NATIVE_RECEIPT_EVENT,
   goalBelongsToSession,
   goalIdentity,
   GOAL_WORKSPACE_BOUND_EVENT,
   goalWorkspaceBinding,
+  activateLiveSessionCapability,
+  liveSessionCapability,
+  liveSessionIdentity,
+  retireLiveSessionCapability,
   type GoalWorkspaceBindingRecord,
   sessionIdentity,
 } from "../shared/continuation.ts";
-import {
-  ORCHESTRATION_ACTIVITY_ENTRY,
-  safeActivityText,
-  type OrchestrationActivityKind,
-  type OrchestrationActivityTone,
-} from "../shared/orchestration-activity.ts";
 import { DEVELOPER_STATE_CHANGED_EVENT } from "../shared/runtime-events.ts";
 import { preferredWorkspace } from "../shared/runtime-preferences.ts";
 import {
@@ -46,6 +51,10 @@ const ConductorInputSchema = Type.Object(
   {
     action: StringEnum([
       "status",
+      "route",
+      "clear",
+      "pause",
+      "resume",
       "add_task",
       "idea",
       "lane_event",
@@ -115,15 +124,58 @@ const NATIVE_COMPLETE = "subagent:async-complete";
 const NATIVE_FOREGROUND_COMPLETE = "subagent:foreground-complete";
 const NATIVE_CONTROL = "subagent:control-event";
 
+export function selectConductorTools(
+  availableTools: readonly string[],
+  directive: string,
+): string[] {
+  const available = new Set(availableTools);
+  const selected = new Set<string>(["conductor"]);
+  const normalized = directive.toLowerCase();
+  const readOnly =
+    /\b(?:read[- ]?only|audit|inspect|review|analy[sz]e|explain|summari[sz]e)\b/.test(
+      normalized,
+    ) &&
+    !/\b(?:fix|implement|change|update|create|write|build|refactor|repair)\b/.test(
+      normalized,
+    );
+  for (const name of ["read", "bash", "goal_gate", "skill", "ask_user_question"])
+    if (available.has(name)) selected.add(name);
+  if (!readOnly)
+    for (const name of ["edit", "write"])
+      if (available.has(name)) selected.add(name);
+  for (const name of available) {
+    if (/^subagent(?:_|$)/.test(name)) selected.add(name);
+    if (/^(?:lsp|ast_grep)/.test(name)) selected.add(name);
+    if (
+      /\b(?:web|url|online|research|latest|current)\b/.test(normalized) &&
+      /^(?:web_|fetch|search_web)/.test(name)
+    )
+      selected.add(name);
+    if (
+      /\b(?:memory|history|previous|prior|session)\b/.test(normalized) &&
+      /^(?:memory|session_search)/.test(name)
+    )
+      selected.add(name);
+  }
+  return [...selected].filter((name) => available.has(name));
+}
+
 function taskId(text: string): string {
   return `task-${createHash("sha256").update(text).digest("hex").slice(0, 12)}`;
 }
 
-function nativeEventKey(value: unknown): string {
+function nativeEventKey(
+  value: unknown,
+  lifecycle: "started" | "attention" | "failed" | "terminal",
+): string {
+  let explicit = "";
   if (value && typeof value === "object") {
     const record = value as Record<string, unknown>;
-    for (const key of ["eventKey", "runId", "id", "asyncDir", "requestId"])
-      if (typeof record[key] === "string") return record[key];
+    for (const key of ["eventKey", "requestId", "asyncDir", "runId", "id"])
+      if (typeof record[key] === "string" && record[key]) {
+        explicit = record[key];
+        break;
+      }
   }
   let serialized: string;
   try {
@@ -131,27 +183,87 @@ function nativeEventKey(value: unknown): string {
   } catch {
     serialized = String(value);
   }
-  return createHash("sha256").update(serialized).digest("hex").slice(0, 20);
+  const digest = createHash("sha256")
+    .update(`${lifecycle}\u0000${explicit}\u0000${serialized}`)
+    .digest("hex")
+    .slice(0, 20);
+  return `native:${lifecycle}:${digest}`;
 }
 
-function nativeRunIds(value: unknown, depth = 0): string[] {
-  if (depth > 5 || value === null || value === undefined) return [];
-  if (Array.isArray(value))
-    return [...new Set(value.flatMap((item) => nativeRunIds(item, depth + 1)))];
-  if (typeof value !== "object") return [];
+function nativeRunIds(value: unknown): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
   const record = value as Record<string, unknown>;
   const ids: string[] = [];
-  for (const [key, candidate] of Object.entries(record)) {
-    if (
-      (key === "runId" || (key === "id" && depth === 0)) &&
-      typeof candidate === "string"
-    )
-      ids.push(candidate);
-    else if (key === "runIds" && Array.isArray(candidate))
-      ids.push(
-        ...candidate.filter((item): item is string => typeof item === "string"),
-      );
-    else ids.push(...nativeRunIds(candidate, depth + 1));
+  if (typeof record.runId === "string" && record.runId)
+    ids.push(record.runId);
+  else if (Array.isArray(record.runIds))
+    ids.push(
+      ...record.runIds.filter(
+        (item): item is string => typeof item === "string" && Boolean(item),
+      ),
+    );
+  else if (typeof record.id === "string" && record.id)
+    ids.push(record.id);
+  return [...new Set(ids)];
+}
+
+type NativeTerminalRecord = { value: unknown; runIds: string[] };
+
+function nativeTerminalRecords(
+  value: unknown,
+  authenticatedIdentity: Record<string, string> = {},
+  depth = 0,
+): NativeTerminalRecord[] {
+  if (!value || typeof value !== "object" || Array.isArray(value) || depth > 5)
+    return [];
+  const record = value as Record<string, unknown>;
+  const identity = { ...authenticatedIdentity };
+  if (depth === 0) {
+    for (const key of [
+      "sessionId",
+      "currentSessionId",
+      "ownerSessionId",
+      "cwd",
+      "workspace",
+      "projectRoot",
+    ]) {
+      const candidate = record[key];
+      if (typeof candidate === "string" && candidate)
+        identity[key] = candidate;
+    }
+  }
+  // Child result metadata is not an authenticated ownership boundary. Keep
+  // parsing child run IDs/status, but never expose child identity fields to
+  // matchingContexts. Only a top-level native identity may discriminate an
+  // owner, and that identity is inherited unchanged by nested records.
+  const scopedValue = { ...record };
+  for (const key of [
+    "sessionId",
+    "currentSessionId",
+    "ownerSessionId",
+    "cwd",
+    "workspace",
+    "projectRoot",
+  ])
+    delete scopedValue[key];
+  Object.assign(scopedValue, identity);
+  const records: NativeTerminalRecord[] = [];
+  const runIds = nativeRunIds(record);
+  if (runIds.length) records.push({ value: scopedValue, runIds });
+  for (const key of ["results", "children", "nestedChildren", "steps"] as const) {
+    const children = record[key];
+    if (!Array.isArray(children)) continue;
+    for (const child of children)
+      records.push(...nativeTerminalRecords(child, identity, depth + 1));
+  }
+  return records;
+}
+
+function nativeAttentionRunIds(value: unknown): string[] {
+  const ids = nativeRunIds(value);
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const event = (value as Record<string, unknown>).event;
+    ids.push(...nativeRunIds(event));
   }
   return [...new Set(ids)];
 }
@@ -180,106 +292,126 @@ function nativeNoticeKind(value: unknown): string {
   return "";
 }
 
-function nativeAgents(value: unknown, depth = 0): string[] {
-  if (depth > 5 || value === null || value === undefined) return [];
-  if (Array.isArray(value))
-    return [...new Set(value.flatMap((item) => nativeAgents(item, depth + 1)))];
-  if (typeof value !== "object") return [];
+function nativeTopLevelString(
+  value: unknown,
+  keys: readonly string[],
+): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const record = value as Record<string, unknown>;
-  const agents: string[] = [];
-  for (const [key, candidate] of Object.entries(record)) {
-    if (key === "agent" && typeof candidate === "string") agents.push(candidate);
-    else if (key === "agents" && Array.isArray(candidate))
-      agents.push(
-        ...candidate.filter((item): item is string => typeof item === "string"),
-      );
-    else agents.push(...nativeAgents(candidate, depth + 1));
+  for (const key of keys) {
+    const candidate = record[key];
+    if (typeof candidate === "string" && candidate.trim()) return candidate;
   }
-  return [...new Set(agents.map((agent) => safeActivityText(agent, 80)))];
+  return;
 }
 
-function nativeMessage(value: unknown): string {
-  if (!value || typeof value !== "object") return "Native subagent update";
-  const record = value as Record<string, unknown>;
-  const nested = [record.notice, record.event].filter(
-    (candidate): candidate is Record<string, unknown> =>
-      Boolean(candidate && typeof candidate === "object"),
-  );
-  for (const candidate of [record, ...nested])
-    for (const key of ["message", "signal", "reason", "summary", "taskPreview"])
-      if (typeof candidate[key] === "string")
-        return safeActivityText(candidate[key]);
-  return "Native subagent update";
-}
+type NativeTerminalOutcome = "complete" | "failed" | "nonterminal";
 
-function nativeFailed(value: unknown): boolean {
-  if (!value || typeof value !== "object") return false;
+function nativeTerminalOutcome(value: unknown): NativeTerminalOutcome {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return "nonterminal";
   const record = value as Record<string, unknown>;
-  const state = typeof record.state === "string" ? record.state : "";
-  return (
+  const markers = [record.state, record.status, record.outcome]
+    .filter((candidate): candidate is string => typeof candidate === "string")
+    .map((candidate) => candidate.trim().toLowerCase().replaceAll("_", "-"));
+  if (
     record.ok === false ||
     record.success === false ||
     record.interrupted === true ||
     record.stopped === true ||
     record.timedOut === true ||
+    record.timedout === true ||
+    record.detached === true ||
+    record.cancelled === true ||
+    record.canceled === true ||
+    record.aborted === true ||
+    record.rejected === true ||
     (typeof record.exitCode === "number" && record.exitCode !== 0) ||
-    [
-      "failed",
-      "stopped",
-      "paused",
-      "timed_out",
-      "cancelled",
-      "aborted",
-    ].includes(state) ||
-    record.status === "failed" ||
-    typeof record.error === "string"
-  );
+    markers.some((marker) =>
+      [
+        "failed",
+        "error",
+        "errored",
+        "rejected",
+        "paused",
+        "stopped",
+        "detached",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "interrupted",
+        "timed-out",
+        "timeout",
+        "timedout",
+      ].includes(marker),
+    ) ||
+    record.error === true ||
+    (typeof record.error === "string" && Boolean(record.error.trim())) ||
+    (typeof record.error === "object" && record.error !== null)
+  )
+    return "failed";
+  if (
+    record.ok === true ||
+    record.success === true ||
+    markers.some((marker) =>
+      ["complete", "completed", "success", "succeeded", "passed"].includes(
+        marker,
+      ),
+    )
+  )
+    return "complete";
+  return "nonterminal";
 }
 
 class ConductorRuntime {
   private readonly activeRuns = new Set<string>();
-  private readonly attention = new Set<string>();
   private readonly wakeKeys = new Set<string>();
   private readonly liveWorkspaceBindings = new Map<
     string,
     GoalWorkspaceBindingRecord
   >();
-  private currentContext: ExtensionContext | undefined;
+  // Route native lifecycle events only to contexts whose persisted lane owns
+  // a run ID, then apply any authenticated top-level session discriminator.
+  private readonly contexts = new Map<
+    string,
+    Readonly<{ ctx: ExtensionContext; live: () => boolean }>
+  >();
   private transitionQueue: Promise<void> = Promise.resolve();
   private readonly pi: ExtensionAPI;
+
+  private goalFence(ctx: ExtensionContext): GoalOperationFence {
+    const key = this.scopeKey(ctx);
+    const candidate = this.contexts.get(key);
+    const live = () =>
+      this.contexts.get(key) === candidate && Boolean(candidate?.live());
+    return {
+      live,
+      // Pi binds this API to the captured AgentSession runner. Other live
+      // sessions use separate runners and cannot receive this delivery.
+      deliveryAllowed: live,
+    };
+  }
+
+  private requireLive(fence: GoalOperationFence): void {
+    if (!fence.live())
+      throw new Error("The Conductor session has shut down or changed workspace.");
+  }
 
   constructor(pi: ExtensionAPI) {
     this.pi = pi;
   }
 
-  private recordActivity(
-    kind: OrchestrationActivityKind,
-    tone: OrchestrationActivityTone,
-    summary: string,
-    details: { agent?: string; taskId?: string; runId?: string } = {},
-  ): void {
-    this.pi.appendEntry(ORCHESTRATION_ACTIVITY_ENTRY, {
-      version: 1,
-      id: randomUUID(),
-      timestamp: Date.now(),
-      kind,
-      tone,
-      summary: safeActivityText(summary),
-      ...(details.agent
-        ? { agent: safeActivityText(details.agent, 80) }
-        : {}),
-      ...(details.taskId
-        ? { taskId: safeActivityText(details.taskId, 100) }
-        : {}),
-      ...(details.runId
-        ? { runId: safeActivityText(details.runId, 100) }
-        : {}),
-    });
+  activateToolsFor(directive: string): string[] {
+    if (typeof this.pi.getAllTools !== "function") return [];
+    return selectConductorTools(
+      this.pi.getAllTools().map((tool) => tool.name),
+      directive,
+    );
   }
 
   private workspace(ctx: ExtensionContext): string {
     const currentSession = sessionIdentity(ctx);
-    const live = this.liveWorkspaceBindings.get(currentSession);
+    const live = this.liveWorkspaceBindings.get(liveSessionIdentity(ctx));
     // SAFETY: this synthetic entry has the exact binding shape consumed below;
     // TypeScript cannot infer the session-manager's heterogeneous entry union.
     const entries = live
@@ -309,15 +441,124 @@ class ConductorRuntime {
       typeof record.workspace !== "string" ||
       !record.workspace ||
       typeof record.requestId !== "string" ||
-      !record.requestId
+      !record.requestId ||
+      typeof record.liveSessionId !== "string" ||
+      !record.liveSessionId ||
+      !authenticatesLiveSessionCapability(
+        record.liveSessionId,
+        record.liveSessionCapability,
+      )
     )
       return;
-    this.liveWorkspaceBindings.set(record.sessionId, {
+    const durableRecord: GoalWorkspaceBindingRecord = {
       version: 1,
       sessionId: record.sessionId,
       workspace: record.workspace,
       requestId: record.requestId,
+    };
+    let authenticatedWorkspace: string;
+    try {
+      authenticatedWorkspace = goalWorkspaceBinding(
+        [
+          {
+            type: "custom",
+            customType: "goal-workspace-binding",
+            data: durableRecord,
+          },
+        ] as unknown as ReturnType<
+          ExtensionContext["sessionManager"]["getEntries"]
+        >,
+        record.sessionId,
+      )!;
+    } catch {
+      return;
+    }
+    if (!authenticatedWorkspace) return;
+    this.purgeSessionScopes(record.liveSessionId, false);
+    this.liveWorkspaceBindings.set(record.liveSessionId, {
+      ...durableRecord,
+      workspace: authenticatedWorkspace,
     });
+  }
+
+  private scopeKey(ctx: ExtensionContext): string {
+    return `${liveSessionIdentity(ctx)}\u0000${resolve(this.workspace(ctx))}`;
+  }
+
+  private scopedKey(ctx: ExtensionContext, key: string): string {
+    return `${this.scopeKey(ctx)}\u0000${key}`;
+  }
+
+  private scopedCount(values: ReadonlySet<string>, ctx: ExtensionContext): number {
+    const prefix = `${this.scopeKey(ctx)}\u0000`;
+    return [...values].filter((value) => value.startsWith(prefix)).length;
+  }
+
+  private async matchingContexts(
+    value: unknown,
+    runIds = nativeRunIds(value),
+  ): Promise<Array<Readonly<{ ctx: ExtensionContext; live: () => boolean }>>> {
+    if (runIds.length === 0) return [];
+    const matches: Array<Readonly<{ ctx: ExtensionContext; live: () => boolean }>> = [];
+    for (const candidate of this.contexts.values()) {
+      const { ctx } = candidate;
+      if (!candidate.live()) continue;
+      try {
+        const checklist = await readGoalChecklist(this.workspace(ctx), sessionIdentity(ctx));
+        if (
+          candidate.live() &&
+          checklist.lanes.some((lane) => runIds.includes(lane.nativeRunId))
+        )
+          matches.push(candidate);
+      } catch {
+        // Missing or foreign session state cannot receive this event.
+      }
+    }
+    // pi-subagents authenticates top-level sessionId on start/completion
+    // lifecycle events. Never infer identity from nested child result content.
+    const nativeSession = nativeTopLevelString(value, [
+      "sessionId",
+      "currentSessionId",
+      "ownerSessionId",
+    ]);
+    if (nativeSession) {
+      const sessionMatches = matches.filter(({ ctx, live }) => {
+        if (!live()) return false;
+        const identities = new Set([sessionIdentity(ctx)]);
+        const manager = ctx.sessionManager as {
+          getSessionId?: () => string | null;
+        };
+        try {
+          const id = manager.getSessionId?.();
+          if (id) identities.add(id);
+        } catch {
+          // A failed identity read cannot authenticate this event.
+        }
+        return identities.has(nativeSession);
+      });
+      return sessionMatches.length === 1 ? sessionMatches : [];
+    }
+
+    // Older lifecycle payloads may carry only a top-level runner cwd. It is a
+    // usable discriminator only when it identifies exactly one goal workspace.
+    const nativeWorkspace = nativeTopLevelString(value, [
+      "cwd",
+      "workspace",
+      "projectRoot",
+    ]);
+    if (nativeWorkspace) {
+      const workspaceMatches = matches.filter(
+        ({ ctx, live }) =>
+          live() && resolve(this.workspace(ctx)) === resolve(nativeWorkspace),
+      );
+      return workspaceMatches.length === 1 ? workspaceMatches : [];
+    }
+
+    if (matches.length <= 1) return matches;
+
+    // A duplicated run ID with no authenticated discriminator is ambiguous.
+    // Fail closed: no lane transition and no native evidence receipt.
+    return [];
   }
 
   private async ownedGoal(ctx: ExtensionContext) {
@@ -330,21 +571,38 @@ class ConductorRuntime {
     return goal;
   }
 
-  async status(ctx: ExtensionContext): Promise<string> {
+  private noOwnedGoal(error: unknown): boolean {
+    return (
+      (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ||
+      (error instanceof Error &&
+        error.message === "No /goal owned by the current Pi session.")
+    );
+  }
+
+  async status(
+    ctx: ExtensionContext,
+    fence?: Pick<GoalOperationFence, "live">,
+  ): Promise<string> {
+    const live = () => fence?.live() ?? true;
+    if (!live()) return "Conductor inactive";
     let phase = "idle";
     let status = "none";
     let mustOpen = 0;
     let lanes = 0;
+    let laneAttention = 0;
     let ledgerAttention = 0;
+    let tracked = 0;
     let goalOwned = false;
     const workspace = this.workspace(ctx);
     try {
       const goal = await this.ownedGoal(ctx);
+      if (!live()) return "Conductor inactive";
       goalOwned = true;
       const checklist = await readGoalChecklist(
         workspace,
         sessionIdentity(ctx),
       );
+      if (!live()) return "Conductor inactive";
       phase = goal.phase;
       status = goal.status;
       mustOpen = checklist.items.filter(
@@ -353,12 +611,22 @@ class ConductorRuntime {
       lanes = checklist.lanes.filter((lane) =>
         ["running", "attention", "retry-planned"].includes(lane.state),
       ).length;
-    } catch {
+      laneAttention = checklist.lanes.filter(
+        (lane) =>
+          ["attention", "failed"].includes(lane.state) ||
+          (lane.state === "terminal" && Boolean(lane.failureClass)),
+      ).length;
+    } catch (error) {
+      if (!this.noOwnedGoal(error)) throw error;
       // No goal is a valid idle Conductor state.
     }
     const ledger = await readTaskLedger(workspace, sessionIdentity(ctx));
+    if (!live()) return "Conductor inactive";
     if (ledger.blocked) ledgerAttention += 1;
     else {
+      tracked = ledger.items.filter(
+        (item) => !["handled", "cancelled"].includes(item.status),
+      ).length;
       if (!goalOwned)
         mustOpen += ledger.items.filter(
           (item) => item.mode === "task" && item.status !== "handled",
@@ -370,13 +638,26 @@ class ConductorRuntime {
         ["delivery-uncertain", "blocked"].includes(item.status),
       ).length;
     }
-    const summary = `goal:${phase}/${status} · must:${mustOpen} · lanes:${Math.max(lanes, this.activeRuns.size)} · attention:${this.attention.size + ledgerAttention}`;
+    const activeLaneCount = Math.max(lanes, this.scopedCount(this.activeRuns, ctx));
+    const attentionCount = laneAttention + ledgerAttention;
+    const idle =
+      !goalOwned &&
+      tracked === 0 &&
+      mustOpen === 0 &&
+      activeLaneCount === 0 &&
+      attentionCount === 0;
+    const summary = idle
+      ? "Conductor idle · no active goal or queued work"
+      : `goal:${phase}/${status} · must:${mustOpen} · lanes:${activeLaneCount} · queue:${tracked} · attention:${attentionCount}`;
+    if (!live()) return summary;
     ctx.ui.setStatus(STATUS_KEY, summary);
+    if (!live()) return summary;
     if (typeof ctx.ui.setWidget === "function")
       ctx.ui.setWidget("conductor", [
-        `Conductor · ${summary}`,
-        "Use /conductor add --paths=src/** <task>; use /subagents-fleet for native lane control.",
+        summary,
+        "Use /conductor <task>; Conductor routes goals, tools, skills, and native agents.",
       ]);
+    if (!live()) return summary;
     this.pi.events?.emit?.(DEVELOPER_STATE_CHANGED_EVENT, {
       source: "conductor",
       reason: summary,
@@ -387,42 +668,129 @@ class ConductorRuntime {
   }
 
   async command(args: string, ctx: ExtensionCommandContext): Promise<void> {
-    await this.bindContext(ctx);
+    const boundSummary = await this.bindContext(ctx);
+    const fence = this.goalFence(ctx);
+    if (!fence.live()) return;
     const value = args.trim();
-    if (!value || value === "status" || value === "open") {
-      const summary = await this.status(ctx);
+    const action = value.toLowerCase();
+    if (!value || action === "status" || action === "open") {
+      ctx.ui.notify(boundSummary, "info");
+      return;
+    }
+    if (action === "help") {
       ctx.ui.notify(
-        `${summary}. Native transcripts, steering, stop, and resume remain in /subagents-fleet.`,
+        "/conductor <task> · status · queued · add --paths=<globs> <task> · idea --paths=<globs> <text> · pause · resume · clear · fleet",
         "info",
       );
       return;
     }
-    if (value === "pause" || value === "resume") {
+    if (action === "clear") {
+      await this.clear(ctx, fence);
+      return;
+    }
+    if (action === "fleet") {
+      ctx.ui.setEditorText("/subagents-fleet");
+      ctx.ui.notify("Native FleetView command placed in the editor.", "info");
+      return;
+    }
+    if (action === "pause" || action === "resume") {
       const goal = await this.ownedGoal(ctx);
       await transitionGoalPause(
         this.workspace(ctx),
         goal,
         sessionIdentity(ctx),
-        value,
-        `${value}d through Conductor`,
+        action,
+        `${action}d through Conductor`,
+        fence.live,
       );
-      await this.status(ctx);
+      this.requireLive(fence);
+      await this.status(ctx, fence);
+      return;
+    }
+    if (action === "queued" || action === "queue") {
+      this.activateToolsFor("execute queued engineering tasks");
+      await runDevelopCommand(
+        this.pi,
+        "queued",
+        { ...ctx, cwd: this.workspace(ctx) },
+        this.goalFence(ctx),
+      );
       return;
     }
     const match = value.match(/^(add|idea)\s+--paths=([^\s]+)\s+(.+)$/s);
-    if (!match) {
+    if (match) {
+      await this.addTask(
+        ctx,
+        match[3],
+        match[1] === "idea",
+        match[2].split(",").filter(Boolean),
+        fence,
+      );
+      return;
+    }
+    if (/^(?:add|idea)\b/i.test(value)) {
       ctx.ui.notify(
-        "Usage: /conductor status|open|add --paths=src/**,test/** <task>|idea --paths=docs/** <text>|pause|resume",
+        "Conductor add/idea requires --paths=<comma-separated-globs> followed by text.",
         "warning",
       );
       return;
     }
-    await this.addTask(
-      ctx,
-      match[3],
-      match[1] === "idea",
-      match[2].split(",").filter(Boolean),
+    this.activateToolsFor(value);
+    await runDevelopCommand(
+      this.pi,
+      value,
+      { ...ctx, cwd: this.workspace(ctx) },
+      this.goalFence(ctx),
     );
+  }
+
+  async clear(
+    ctx: ExtensionContext,
+    fence: GoalOperationFence = this.goalFence(ctx),
+  ): Promise<void> {
+    const workspace = this.workspace(ctx);
+    let clearedGoal = false;
+    let goal: Awaited<ReturnType<typeof readGoalSnapshot>> | undefined;
+    try {
+      goal = await this.ownedGoal(ctx);
+      this.requireLive(fence);
+    } catch (error) {
+      this.requireLive(fence);
+      if (!this.noOwnedGoal(error)) throw error;
+    }
+    if (goal && !new Set(["achieved", "cleared", "impossible"]).has(goal.status)) {
+      await withGoalMutationFence(fence.live, () =>
+        updateGoalFields(
+          this.workspace(ctx),
+          goal.revision,
+          {
+            status: "cleared",
+            last_gate: "conductor_clear",
+            last_reason: "cleared by explicit Conductor command",
+          },
+          sessionIdentity(ctx),
+          fence.live,
+        ),
+      );
+      this.requireLive(fence);
+      clearedGoal = true;
+    }
+    this.removeScope(ctx, true);
+    ctx.ui.setStatus(STATUS_KEY, undefined);
+    if (typeof ctx.ui.setWidget === "function")
+      ctx.ui.setWidget("conductor", undefined);
+    ctx.ui.notify(
+      clearedGoal
+        ? "Conductor cleared the owned goal and its session coordination state. Durable queued items were preserved."
+        : "Conductor is already clear. Durable queued items were preserved.",
+      "info",
+    );
+    this.pi.events?.emit?.(DEVELOPER_STATE_CHANGED_EVENT, {
+      source: "conductor",
+      reason: "clear",
+      sessionId: sessionIdentity(ctx),
+      workspace,
+    });
   }
 
   async addTask(
@@ -430,14 +798,23 @@ class ConductorRuntime {
     text: string,
     idea: boolean,
     allowedPaths: string[],
+    fence: GoalOperationFence = this.goalFence(ctx),
   ): Promise<void> {
+    this.requireLive(fence);
     if (allowedPaths.length === 0)
       throw new Error("Conductor tasks require at least one owned path.");
     const workspace = this.workspace(ctx);
     const id = taskId(text);
+    let ownsGoal = true;
     try {
       await this.ownedGoal(ctx);
-    } catch {
+      this.requireLive(fence);
+    } catch (error) {
+      this.requireLive(fence);
+      if (!this.noOwnedGoal(error)) throw error;
+      ownsGoal = false;
+    }
+    if (!ownsGoal) {
       await enqueueTaskItem(workspace, sessionIdentity(ctx), {
         requestId: id,
         mode: idea ? "idea" : "task",
@@ -446,65 +823,63 @@ class ConductorRuntime {
           allowedPaths,
           provenance: "conductor",
         },
-      });
-      this.recordActivity(
-        "orchestrator",
-        "info",
-        `Conductor queued ${idea ? "idea" : "task"}: ${text}`,
-        { taskId: id },
-      );
-      await this.status(ctx);
+      }, { mutationAllowed: fence.live });
+      this.requireLive(fence);
+      await this.status(ctx, fence);
       return;
     }
     const checklist = await readGoalChecklist(workspace, sessionIdentity(ctx));
-    await appendGoalTasks(
-      workspace,
-      checklist.revision,
-      [
-        {
-          id,
-          text,
-          priority: idea ? "OPTIONAL" : "MUST",
-          source: idea ? "derived" : "user",
-          allowedPaths,
-        },
-      ],
-      sessionIdentity(ctx),
+    this.requireLive(fence);
+    await withGoalMutationFence(fence.live, () =>
+      appendGoalTasks(
+        workspace,
+        checklist.revision,
+        [
+          {
+            id,
+            text,
+            priority: idea ? "OPTIONAL" : "MUST",
+            source: idea ? "derived" : "user",
+            allowedPaths,
+          },
+        ],
+        sessionIdentity(ctx),
+        { mutationAllowed: fence.live },
+      ),
     );
+    this.requireLive(fence);
     const updatedChecklist = await readGoalChecklist(
       workspace,
       sessionIdentity(ctx),
     );
+    this.requireLive(fence);
     const goal = await this.ownedGoal(ctx);
-    await updateGoalFields(
-      workspace,
-      goal.revision,
-      {
-        checklist_revision: updatedChecklist.revision,
-        last_gate: idea ? "conductor_idea" : "conductor_add",
-        last_reason: `${idea ? "idea" : "task"} ${id} captured for the next safe parent boundary`,
-      },
-      sessionIdentity(ctx),
+    this.requireLive(fence);
+    await withGoalMutationFence(fence.live, () =>
+      updateGoalFields(
+        workspace,
+        goal.revision,
+        {
+          checklist_revision: updatedChecklist.revision,
+          last_gate: idea ? "conductor_idea" : "conductor_add",
+          last_reason: `${idea ? "idea" : "task"} ${id} captured for the next safe parent boundary`,
+        },
+        sessionIdentity(ctx),
+        fence.live,
+      ),
     );
-    this.recordActivity(
-      "orchestrator",
-      "info",
-      `Conductor attached ${idea ? "idea" : "task"} to the active goal: ${text}`,
-      { taskId: id },
-    );
-    this.pi.sendMessage(
-      {
-        customType: "conductor-cue",
-        content: `Conductor captured ${id}: ${text}. Reconcile it at the next safe parent boundary; do not interrupt active writer ownership.`,
-        display: true,
-      },
-      { deliverAs: "followUp", triggerTurn: true },
-    );
-    await this.status(ctx);
+    this.requireLive(fence);
+    await this.status(ctx, fence);
   }
 
-  async laneEvent(ctx: ExtensionContext, input: ConductorInput): Promise<void> {
+  async laneEvent(
+    ctx: ExtensionContext,
+    input: ConductorInput,
+    fence: GoalOperationFence = this.goalFence(ctx),
+  ): Promise<void> {
+    this.requireLive(fence);
     await this.ownedGoal(ctx);
+    this.requireLive(fence);
     if (!input.taskId || !input.eventKey || !input.eventType)
       throw new Error("lane_event requires taskId, eventKey, and eventType.");
     if (
@@ -515,10 +890,12 @@ class ConductorRuntime {
       )) !== input.promptDigest
     )
       throw new Error("Lane prompt artifact digest does not match its bytes.");
+    this.requireLive(fence);
     const checklist = await readGoalChecklist(
       this.workspace(ctx),
       sessionIdentity(ctx),
     );
+    this.requireLive(fence);
     const event: LaneEvent = {
       eventKey: input.eventKey,
       taskId: input.taskId,
@@ -546,41 +923,58 @@ class ConductorRuntime {
       ...(input.promptArtifact ? { promptArtifact: input.promptArtifact } : {}),
       ...(input.promptDigest ? { promptDigest: input.promptDigest } : {}),
     };
-    await updateGoalChecklist(
-      this.workspace(ctx),
-      checklist.revision,
-      (current) => reduceLaneEvent(current, event),
-      sessionIdentity(ctx),
+    await withGoalMutationFence(fence.live, () =>
+      updateGoalChecklist(
+        this.workspace(ctx),
+        checklist.revision,
+        (current) => reduceLaneEvent(current, event),
+        sessionIdentity(ctx),
+        { mutationAllowed: fence.live },
+      ),
     );
-    this.recordActivity(
-      input.eventType === "accepted" || input.eventType === "terminal"
-        ? "handoff"
-        : "orchestrator",
-      input.eventType === "failed"
-        ? "error"
-        : input.eventType === "attention" || input.eventType === "retry-planned"
-          ? "warning"
-          : input.eventType === "accepted" || input.eventType === "terminal"
-            ? "success"
-            : "info",
-      `${input.agent ?? "Conductor"} reported ${input.eventType} for ${input.taskId}`,
-      {
-        agent: input.agent,
-        taskId: input.taskId,
-        runId: input.nativeRunId,
-      },
-    );
+    this.requireLive(fence);
     // lane_event is agent-callable coordination state only. It must never mint
     // gate-trusted native receipts; those are emitted exclusively by Pi's native
     // subagent lifecycle handlers after their matching lane transition succeeds.
-    await this.status(ctx);
+    await this.status(ctx, fence);
   }
 
   async tool(input: ConductorInput, ctx: ExtensionContext) {
-    await this.bindContext(ctx);
-    if (input.action === "status") {
-      const summary = await this.status(ctx);
-      return { summary };
+    const boundSummary = await this.bindContext(ctx);
+    const fence = this.goalFence(ctx);
+    if (!fence.live())
+      throw new Error("The Conductor session has already shut down.");
+    if (input.action === "status") return { summary: boundSummary };
+    if (input.action === "route") {
+      if (!input.text) throw new Error("route requires a task directive.");
+      const activatedTools = this.activateToolsFor(input.text);
+      await runDevelopCommand(
+        this.pi,
+        input.text,
+        { ...ctx, cwd: this.workspace(ctx) } as ExtensionCommandContext,
+        this.goalFence(ctx),
+      );
+      return {
+        summary: `Conductor routed the canonical goal with ${activatedTools.length} selected tool(s).`,
+        activatedTools,
+      };
+    }
+    if (input.action === "clear") {
+      await this.clear(ctx, fence);
+      return { summary: "Conductor cleared safely; durable queue preserved." };
+    }
+    if (input.action === "pause" || input.action === "resume") {
+      const goal = await this.ownedGoal(ctx);
+      await transitionGoalPause(
+        this.workspace(ctx),
+        goal,
+        sessionIdentity(ctx),
+        input.action,
+        `${input.action}d through Conductor tool`,
+        fence.live,
+      );
+      this.requireLive(fence);
+      return { summary: `Conductor ${input.action}d the owned goal.` };
     }
     if (input.action === "queue_list") {
       const ledger = await readTaskLedger(
@@ -608,8 +1002,10 @@ class ConductorRuntime {
           payload: { summary: input.text, provenance: "conductor" },
           dependsOn: input.dependsOn,
         },
+        { mutationAllowed: fence.live },
       );
-      await this.status(ctx);
+      this.requireLive(fence);
+      await this.status(ctx, fence);
       return {
         summary: `${QUEUE_MODE_LABELS[input.queueMode]} item ${item.id} queued`,
         item,
@@ -626,8 +1022,10 @@ class ConductorRuntime {
         input.itemId,
         input.reconciliation,
         input.reason,
+        { mutationAllowed: fence.live },
       );
-      await this.status(ctx);
+      this.requireLive(fence);
+      await this.status(ctx, fence);
       return { summary: `queue item ${item.id} is ${item.status}`, item };
     }
     if (input.action === "add_task" || input.action === "idea") {
@@ -638,177 +1036,160 @@ class ConductorRuntime {
         input.text,
         input.action === "idea",
         input.allowedPaths,
+        fence,
       );
       return {
         summary: `${input.action} captured`,
         taskId: taskId(input.text),
       };
     }
-    await this.laneEvent(ctx, input);
+    await this.laneEvent(ctx, input, fence);
     return { summary: "native lane receipt recorded" };
-  }
-
-  private async agentsForTasks(taskIds: readonly string[]): Promise<string[]> {
-    const ctx = this.currentContext;
-    if (!ctx || taskIds.length === 0) return [];
-    try {
-      const checklist = await readGoalChecklist(
-        this.workspace(ctx),
-        sessionIdentity(ctx),
-      );
-      return [
-        ...new Set(
-          checklist.lanes
-            .filter(
-              (lane) =>
-                (taskIds.includes(lane.taskId) ||
-                  taskIds.includes(lane.nativeRunId)) &&
-                lane.agent,
-            )
-            .map((lane) => lane.agent),
-        ),
-      ];
-    } catch {
-      return [];
-    }
   }
 
   onNativeStarted(value: unknown): Promise<void> {
     return this.serialize(async () => {
-      if (!(await this.hasOwnedGoal())) return;
-      const key = nativeEventKey(value);
-      const matched = await this.reduceNative(value, "started", key);
-      if (matched.length > 0) {
-        this.activeRuns.add(key);
-        await this.recordNativeReceipt(key, "started", matched);
-        const agents = nativeAgents(value);
-        if (agents.length === 0)
-          agents.push(...(await this.agentsForTasks(matched)));
-        this.recordActivity(
-          "agent",
-          "info",
-          `${agents.join(", ") || "Subagent"} started ${matched.join(", ")}`,
-          {
-            agent: agents[0],
-            taskId: matched[0],
-            runId: nativeRunIds(value)[0],
-          },
-        );
+      for (const { ctx, live } of await this.matchingContexts(value)) {
+        if (!live()) continue;
+        const key = nativeEventKey(value, "started");
+        const matched = await this.reduceNative(ctx, value, "started", key, undefined, live);
+        if (matched.length > 0) {
+          if (!live()) continue;
+          for (const runId of matched)
+            this.activeRuns.add(this.scopedKey(ctx, runId));
+          await this.recordNativeReceipt(ctx, key, "started", matched, live);
+        }
+        if (live()) await this.refresh(ctx, live);
       }
-      await this.refresh();
     });
   }
 
   onNativeComplete(value: unknown): Promise<void> {
     return this.serialize(async () => {
-      if (!(await this.hasOwnedGoal())) return;
-      const key = nativeEventKey(value);
-      this.activeRuns.delete(key);
-      const failed = nativeFailed(value);
-      const matched = await this.reduceNative(
-        value,
-        failed ? "failed" : "terminal",
-        key,
-      );
-      // A delayed/foreign terminal event must not become trusted evidence when
-      // the reducer rejects it (for example terminal-after-failed).
-      if (matched.length) {
-        await this.recordNativeReceipt(
-          key,
-          failed ? "failed" : "complete",
-          matched,
-        );
-        const agents = nativeAgents(value);
-        if (agents.length === 0)
-          agents.push(...(await this.agentsForTasks(matched)));
-        this.recordActivity(
-          failed ? "notification" : "handoff",
-          failed ? "error" : "success",
-          failed
-            ? `${agents.join(", ") || "Subagent"} failed ${matched.join(", ")}: ${nativeMessage(value)}`
-            : `${agents.join(", ") || "Subagent"} completed ${matched.join(", ")} and returned its handoff`,
-          {
-            agent: agents[0],
-            taskId: matched[0],
-            runId: nativeRunIds(value)[0],
-          },
-        );
+      for (const terminal of nativeTerminalRecords(value)) {
+        for (const { ctx, live } of await this.matchingContexts(
+          terminal.value,
+          terminal.runIds,
+        )) {
+          const outcome = nativeTerminalOutcome(terminal.value);
+          if (outcome === "nonterminal") continue;
+          const failed = outcome === "failed";
+          const lifecycle = failed ? "failed" : "terminal";
+          const key = nativeEventKey(terminal.value, lifecycle);
+          if (!live()) continue;
+          for (const runId of terminal.runIds)
+            this.activeRuns.delete(this.scopedKey(ctx, runId));
+          const matched = await this.reduceNative(
+            ctx,
+            terminal.value,
+            failed ? "failed" : "terminal",
+            key,
+            terminal.runIds,
+            live,
+          );
+          // A delayed/foreign terminal event must not become trusted evidence
+          // when the reducer rejects it (for example terminal-after-failed).
+          if (matched.length)
+            await this.recordNativeReceipt(
+              ctx,
+              key,
+              failed ? "failed" : "complete",
+              matched,
+              live,
+            );
+          if (failed && matched.length > 0 && live())
+            this.wakeOnce(
+              ctx,
+              `complete:${key}`,
+              `Conductor detected a failed owned lane (${matched.join(", ")}). Inspect the native run, then recover only that task using its configured fallback/retry policy.`,
+            );
+          if (live()) await this.refresh(ctx, live);
+        }
       }
-      if (failed && matched.length > 0) {
-        this.attention.add(key);
-        this.wakeOnce(
-          `complete:${key}`,
-          `Conductor detected a failed owned lane (${matched.join(", ")}). Inspect the native run, then recover only that task using its configured fallback/retry policy.`,
-        );
-      }
-      await this.refresh();
     });
   }
 
   onNativeAttention(value: unknown): Promise<void> {
     return this.serialize(async () => {
-      if (!(await this.hasOwnedGoal())) return;
-      const kind = nativeNoticeKind(value);
-      if (kind === "active_long_running" || kind === "recovered") {
-        await this.refresh();
-        return;
-      }
-      const key = nativeEventKey(value);
-      const matched = await this.reduceNative(value, "attention", key);
-      if (matched.length > 0) {
-        this.attention.add(key);
-        await this.recordNativeReceipt(key, "attention", matched);
-        const agents = nativeAgents(value);
-        if (agents.length === 0)
-          agents.push(...(await this.agentsForTasks(matched)));
-        this.recordActivity(
-          "notification",
-          "warning",
-          `${agents.join(", ") || "Subagent"} → orchestrator: ${nativeMessage(value)}`,
-          {
-            agent: agents[0],
-            taskId: matched[0],
-            runId: nativeRunIds(value)[0],
-          },
+      const runIds = nativeAttentionRunIds(value);
+      for (const { ctx, live } of await this.matchingContexts(value, runIds)) {
+        if (!live()) continue;
+        const kind = nativeNoticeKind(value);
+        if (kind === "active_long_running" || kind === "recovered") {
+          if (live()) await this.refresh(ctx, live);
+          continue;
+        }
+        const key = nativeEventKey(value, "attention");
+        const matched = await this.reduceNative(
+          ctx,
+          value,
+          "attention",
+          key,
+          runIds,
+          live,
         );
-        this.wakeOnce(
-          `attention:${key}`,
-          `Conductor received native attention for owned task ${matched.join(", ")}. Inspect /subagents-fleet; steer or resume once before relaunching a writer.`,
-        );
+        if (matched.length > 0) {
+          await this.recordNativeReceipt(ctx, key, "attention", matched, live);
+          if (!live()) continue;
+          this.wakeOnce(
+            ctx,
+            `attention:${key}`,
+            `Conductor received native attention for owned task ${matched.join(", ")}. Inspect /subagents-fleet; steer or resume once before relaunching a writer.`,
+          );
+        }
+        if (live()) await this.refresh(ctx, live);
       }
-      await this.refresh();
     });
   }
 
-  bindContext(ctx: ExtensionContext): Promise<void> {
+  bindContext(ctx: ExtensionContext): Promise<string> {
     return this.serialize(async () => {
-      const scopeChanged =
-        !this.currentContext ||
-        sessionIdentity(this.currentContext) !== sessionIdentity(ctx) ||
-        resolve(this.currentContext.cwd) !== resolve(ctx.cwd);
-      if (scopeChanged) {
-        this.activeRuns.clear();
-        this.attention.clear();
-        this.wakeKeys.clear();
-      }
+      const key = this.scopeKey(ctx);
+      const liveSession = liveSessionIdentity(ctx);
+      const sessionPrefix = `${liveSession}\u0000`;
+      if (
+        [...this.contexts.keys()].some(
+          (candidate) => candidate.startsWith(sessionPrefix) && candidate !== key,
+        )
+      )
+        this.purgeSessionScopes(liveSession, false);
       try {
+        const capability = liveSessionCapability(ctx);
+        const live = () =>
+          authenticatesLiveSessionCapability(liveSession, capability);
+        if (live()) this.contexts.set(key, { ctx, live });
+        // Keep a live lease for a session with no goal yet: route/develop may
+        // create its first goal after this binding. Native matching still
+        // fails closed because it independently checks durable lane ownership.
         await this.ownedGoal(ctx);
-        this.currentContext = ctx;
       } catch {
-        this.currentContext = undefined;
+        if (!this.contexts.get(key)?.live()) this.contexts.delete(key);
       }
-      await this.status(ctx);
+      return this.status(ctx, this.goalFence(ctx));
     });
   }
 
-  clearContext(): Promise<void> {
+  clearContext(ctx: ExtensionContext): Promise<void> {
     return this.serialize(async () => {
-      this.currentContext = undefined;
-      this.activeRuns.clear();
-      this.attention.clear();
-      this.wakeKeys.clear();
-      this.liveWorkspaceBindings.clear();
+      this.removeScope(ctx, true);
+      ctx.ui.setStatus(STATUS_KEY, undefined);
+      if (typeof ctx.ui.setWidget === "function")
+        ctx.ui.setWidget("conductor", undefined);
     });
+  }
+
+  private removeScope(ctx: ExtensionContext, removeBinding: boolean): void {
+    this.purgeSessionScopes(liveSessionIdentity(ctx), removeBinding);
+  }
+
+  private purgeSessionScopes(session: string, removeBinding: boolean): void {
+    const prefix = `${session}\u0000`;
+    for (const key of [...this.contexts.keys()])
+      if (key.startsWith(prefix)) this.contexts.delete(key);
+    for (const collection of [this.activeRuns, this.wakeKeys])
+      for (const value of [...collection])
+        if (value.startsWith(prefix)) collection.delete(value);
+    if (removeBinding) this.liveWorkspaceBindings.delete(session);
   }
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
@@ -820,97 +1201,141 @@ class ConductorRuntime {
     return result;
   }
 
-  private async hasOwnedGoal(): Promise<boolean> {
-    if (!this.currentContext) return false;
-    try {
-      await this.ownedGoal(this.currentContext);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   private async recordNativeReceipt(
+    ctx: ExtensionContext,
     eventKey: string,
     status: string,
     // IDs are supplied exclusively by reduceNative after a matching persisted
     // lane accepted this exact lifecycle event. Never re-parse the native
     // payload here: it may contain unrelated IDs.
     runIds: readonly string[],
+    live: () => boolean = () => true,
   ): Promise<void> {
-    const ctx = this.currentContext;
-    const sessionId = ctx ? sessionIdentity(ctx) : "";
-    const goal = ctx ? await this.ownedGoal(ctx) : undefined;
-    const goalId = goal ? goalIdentity(goal.fields) : "";
+    if (!live()) return;
+    const sessionId = sessionIdentity(ctx);
+    const goal = await this.ownedGoal(ctx);
+    if (!live()) return;
+    const goalId = goalIdentity(goal.fields);
     if (!goalId) return;
+    let capability: object;
+    try {
+      capability = liveSessionCapability(ctx);
+    } catch {
+      return;
+    }
+    if (!authenticatesLiveSessionCapability(liveSessionIdentity(ctx), capability))
+      return;
     const receipt = {
       eventKey,
       status,
       runIds,
       sessionId,
+      liveSessionId: liveSessionIdentity(ctx),
+      liveSessionCapability: capability,
       goalId,
+      workspace: this.workspace(ctx),
       recordedAt: Date.now(),
     };
     this.pi.events.emit(CONDUCTOR_NATIVE_RECEIPT_EVENT, receipt);
-    this.pi.appendEntry("conductor-native-receipt", receipt);
+    // Native lifecycle evidence is durable in the lane/checklist. This
+    // runner-bound event supplies the matching live-session receipt bridge.
   }
 
   private async reduceNative(
+    ctx: ExtensionContext,
     value: unknown,
     type: "started" | "attention" | "failed" | "terminal",
     eventKey: string,
+    runIds = nativeRunIds(value),
+    live: () => boolean = () => true,
   ): Promise<string[]> {
-    const ctx = this.currentContext;
-    if (!ctx) return [];
+    if (!live()) return [];
     try {
       await this.ownedGoal(ctx);
+      if (!live()) return [];
     } catch {
       return [];
     }
     const matched: string[] = [];
-    const runIds = nativeRunIds(value);
     for (const runId of runIds) {
-      const current = await readGoalChecklist(
-        this.workspace(ctx),
-        sessionIdentity(ctx),
-      );
-      const lane = current.lanes.find(
-        (candidate) => candidate.nativeRunId === runId,
-      );
-      if (!lane || lane.eventKeys.includes(eventKey)) continue;
-      const updated = reduceLaneEvent(current, {
-        eventKey,
-        taskId: lane.taskId,
-        type,
-        nativeRunId: runId,
-        ...(type === "failed" ? { failureClass: "native-failure" } : {}),
-      });
-      // Reducers may intentionally ignore stale attention. Treat it as no
-      // lifecycle transition and do not emit a receipt.
-      if (updated === current || updated.revision === current.revision)
-        continue;
-      await updateGoalChecklist(
-        this.workspace(ctx),
-        current.revision,
-        () => updated,
-        sessionIdentity(ctx),
-      );
-      matched.push(runId);
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const current = await readGoalChecklist(
+          this.workspace(ctx),
+          sessionIdentity(ctx),
+        );
+        if (!live()) return matched;
+        const lane = current.lanes.find(
+          (candidate) => candidate.nativeRunId === runId,
+        );
+        if (!lane || lane.eventKeys.includes(eventKey)) break;
+        const reduced = reduceLaneEvent(current, {
+          eventKey,
+          taskId: lane.taskId,
+          type,
+          nativeRunId: runId,
+          ...(type === "failed" ? { failureClass: "native-failure" } : {}),
+        });
+        // Reducers may intentionally ignore stale attention. Treat it as no
+        // lifecycle transition and do not emit a receipt.
+        if (reduced === current || reduced.revision === current.revision) break;
+        const receiptStatus: GoalLane["nativeReceiptStatus"] =
+          type === "terminal" ? "complete" : type;
+        const updated = {
+          ...reduced,
+          lanes: reduced.lanes.map((candidate) =>
+            candidate.nativeRunId === runId
+              ? {
+                  ...candidate,
+                  nativeReceiptStatus: receiptStatus,
+                  nativeReceiptEventKey: eventKey,
+                }
+              : candidate,
+          ),
+        };
+        try {
+          await withGoalMutationFence(live, () =>
+            updateGoalChecklist(
+              this.workspace(ctx),
+              current.revision,
+              () => updated,
+              sessionIdentity(ctx),
+            ),
+          );
+          if (!live()) return matched;
+          matched.push(runId);
+          break;
+        } catch (error) {
+          if (
+            attempt < 7 &&
+            error instanceof Error &&
+            error.message.startsWith("Stale checklist revision:")
+          )
+            continue;
+          throw error;
+        }
+      }
     }
     return matched;
   }
 
-  private wakeOnce(key: string, content: string): void {
-    if (this.wakeKeys.has(key)) return;
-    this.wakeKeys.add(key);
-    this.pi.sendMessage(
-      { customType: "conductor-attention", content, display: true },
-      { deliverAs: "followUp", triggerTurn: true },
+  private wakeOnce(ctx: ExtensionContext, key: string, content: string): void {
+    const scoped = this.scopedKey(ctx, key);
+    if (this.wakeKeys.has(scoped)) return;
+    this.wakeKeys.add(scoped);
+    const prefix = `${this.scopeKey(ctx)}\u0000`;
+    const scopedWakeKeys = [...this.wakeKeys].filter((candidate) =>
+      candidate.startsWith(prefix),
     );
+    for (const expired of scopedWakeKeys.slice(0, -100))
+      this.wakeKeys.delete(expired);
+    ctx.ui.notify(content, "warning");
   }
 
-  private async refresh(): Promise<void> {
-    if (this.currentContext) await this.status(this.currentContext);
+  private async refresh(
+    ctx: ExtensionContext,
+    live: () => boolean = () => true,
+  ): Promise<void> {
+    await this.status(ctx, { live });
   }
 }
 
@@ -919,7 +1344,7 @@ export default function conductorExtension(pi: ExtensionAPI): void {
 
   pi.registerCommand("conductor", {
     description:
-      "Show goal/lane status or append work without replacing native FleetView controls",
+      "Coordinate a task, inspect status, manage queue/goal state, or open FleetView",
     handler: (args, ctx) => runtime.command(args, ctx),
   });
 
@@ -927,12 +1352,12 @@ export default function conductorExtension(pi: ExtensionAPI): void {
     name: "conductor",
     label: "Conductor",
     description:
-      "Append immutable goal tasks and record native lane/recovery receipts. Pi-subagents remains the executor and control channel.",
+      "Coordinate engineering work through the canonical goal, recommend relevant tools/skills/native agents, manage queue/goal state, and record lane receipts.",
     promptSnippet:
-      "Update the active goal checklist or link a native subagent lane",
+      "Use Conductor when durable multi-lane coordination is useful; installed tools remain available",
     promptGuidelines: [
-      "Use conductor to append mid-flight goal tasks and lane receipts; never invent a second run or mission store.",
-      "Use native /subagents-fleet, subagent, and subagent_supervisor controls for execution, steering, stop, resume, and decisions.",
+      "Call conductor route for new executable work, status for inspection, and clear only on explicit user request.",
+      "Conductor recommends tools and native-agent controls but never replaces canonical goal gates, task-manager state, or pi-subagents execution authority.",
     ],
     parameters: ConductorInputSchema,
     async execute(_id, input, _signal, _onUpdate, ctx) {
@@ -944,22 +1369,27 @@ export default function conductorExtension(pi: ExtensionAPI): void {
     },
   });
 
-  const unsubscribers = [
-    pi.events.on(GOAL_WORKSPACE_BOUND_EVENT, (value) =>
-      runtime.onGoalWorkspaceBound(value),
-    ),
-    pi.events.on(NATIVE_STARTED, (value) => runtime.onNativeStarted(value)),
-    pi.events.on(NATIVE_COMPLETE, (value) => runtime.onNativeComplete(value)),
-    pi.events.on(NATIVE_FOREGROUND_COMPLETE, (value) =>
-      runtime.onNativeComplete(value),
-    ),
-    pi.events.on(NATIVE_CONTROL, (value) => runtime.onNativeAttention(value)),
-  ];
+  // These listeners belong to the extension instance, not to any one session.
+  // Each callback routes by durable lane ownership.
+  pi.events.on(GOAL_WORKSPACE_BOUND_EVENT, (value) =>
+    runtime.onGoalWorkspaceBound(value),
+  );
+  pi.events.on(NATIVE_STARTED, (value) => runtime.onNativeStarted(value));
+  pi.events.on(NATIVE_COMPLETE, (value) => runtime.onNativeComplete(value));
+  pi.events.on(NATIVE_FOREGROUND_COMPLETE, (value) =>
+    runtime.onNativeComplete(value),
+  );
+  pi.events.on(NATIVE_CONTROL, (value) => runtime.onNativeAttention(value));
 
-  pi.on("session_start", (_event, ctx) => runtime.bindContext(ctx));
-  pi.on("agent_settled", (_event, ctx) => runtime.bindContext(ctx));
-  pi.on("session_shutdown", async () => {
-    for (const unsubscribe of unsubscribers) unsubscribe();
-    await runtime.clearContext();
+  pi.on("session_start", async (_event, ctx) => {
+    activateLiveSessionCapability(ctx);
+    await runtime.bindContext(ctx);
+  });
+  pi.on("agent_settled", async (_event, ctx) => {
+    await runtime.bindContext(ctx);
+  });
+  pi.on("session_shutdown", async (_event, ctx) => {
+    retireLiveSessionCapability(ctx);
+    await runtime.clearContext(ctx);
   });
 }

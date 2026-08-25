@@ -54,6 +54,7 @@ export interface RunDirectMemoryCompletionOptions {
   signal?: AbortSignal;
   requireAtomicShrink?: boolean;
   expectedTarget?: ReviewMemoryOperation["target"];
+  isLive?: () => boolean;
 }
 
 /** Shared transport gate: review/flush/consolidation/correction all default to
@@ -320,8 +321,17 @@ export async function applyReviewOperations(
   options: {
     requireAtomicShrink?: boolean;
     expectedTarget?: ReviewMemoryOperation["target"];
+    signal?: AbortSignal;
+    isLive?: () => boolean;
   } = {},
 ): Promise<ApplyReviewOperationsResult> {
+  if (options.signal?.aborted || (options.isLive && !options.isLive())) {
+    return { appliedCount: 0, skippedCount: operations.length, error: "Session context is no longer live." };
+  }
+  const mutationFence = {
+    signal: options.signal,
+    isLive: options.isLive,
+  };
   if (options.requireAtomicShrink) {
     if (operations.length === 0) {
       return {
@@ -373,7 +383,10 @@ export async function applyReviewOperations(
     const result = await activeStore.applyMutationPlan(
       memoryTarget,
       mutationOperations,
-      { requireShrink: true },
+      {
+        requireShrink: true,
+        ...mutationFence,
+      },
     );
     return result.success
       ? { appliedCount: operations.length, skippedCount: 0 }
@@ -388,6 +401,10 @@ export async function applyReviewOperations(
   let skippedCount = 0;
 
   for (const op of operations) {
+    if (options.isLive && !options.isLive()) {
+      skippedCount += operations.length - appliedCount - skippedCount;
+      break;
+    }
     if (op.target === "project" && !projectStore) {
       skippedCount++;
       continue;
@@ -415,14 +432,19 @@ export async function applyReviewOperations(
             category,
             failureReason: op.failure_reason,
             project: projectName ?? undefined,
-          });
+          }, mutationFence);
           if (result.success) {
             appliedCount++;
           } else {
             skippedCount++;
           }
         } else {
-          result = await activeStore.add(memoryTarget, op.content);
+          result = await activeStore.add(
+            memoryTarget,
+            op.content,
+            options.signal,
+            mutationFence,
+          );
           if (result.success) {
             appliedCount++;
           } else {
@@ -440,6 +462,7 @@ export async function applyReviewOperations(
           memoryTarget,
           op.old_text,
           op.content,
+          mutationFence,
         );
         if (result.success) {
           appliedCount++;
@@ -453,7 +476,7 @@ export async function applyReviewOperations(
           skippedCount++;
           continue;
         }
-        result = await activeStore.remove(memoryTarget, op.old_text);
+        result = await activeStore.remove(memoryTarget, op.old_text, mutationFence);
         if (result.success) {
           appliedCount++;
         } else {
@@ -492,6 +515,9 @@ export async function runDirectMemoryCompletion(
   projectName?: string | null,
   deps: { completeSimple?: typeof completeSimple } = {},
 ): Promise<DirectReviewResult> {
+  if (options.signal?.aborted || (options.isLive && !options.isLive())) {
+    return { ok: false, appliedCount: 0, fallbackReason: "aborted" };
+  }
   const complete = deps.completeSimple ?? completeSimple;
   const model = resolveReviewModel(
     ctx.model,
@@ -520,7 +546,9 @@ export async function runDirectMemoryCompletion(
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 120000;
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  if (options.signal) {
+  if (options.signal?.aborted) {
+    controller.abort();
+  } else if (options.signal) {
     options.signal.addEventListener("abort", () => controller.abort(), {
       once: true,
     });
@@ -539,6 +567,9 @@ export async function runDirectMemoryCompletion(
   };
 
   try {
+    if (controller.signal.aborted || (options.isLive && !options.isLive())) {
+      return { ok: false, appliedCount: 0, fallbackReason: "aborted" };
+    }
     let response;
     try {
       response = await complete(
@@ -606,6 +637,8 @@ export async function runDirectMemoryCompletion(
       {
         requireAtomicShrink: options.requireAtomicShrink,
         expectedTarget: options.expectedTarget,
+        signal: controller.signal,
+        isLive: options.isLive,
       },
     );
     if (applied.error) {

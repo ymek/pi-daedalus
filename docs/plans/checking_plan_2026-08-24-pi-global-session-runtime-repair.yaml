@@ -1,0 +1,47 @@
+schema_version: 1
+template_id: checking_plan.v1
+title: Checking Plan - PI Global Session Runtime Repair
+description: Verify every approved runtime isolation, de-gating, integrity, and setup requirement with direct code and test evidence.
+maintainers:
+  - { name: Codex, role_id: primary_integrator }
+plan_ref:
+  plan_path: docs/plans/2026-08-24-pi-global-session-runtime-repair.yaml
+  plan_name: pi-global-session-runtime-repair
+  paired_checking_plan: docs/plans/checking_plan_2026-08-24-pi-global-session-runtime-repair.yaml
+required_context_files_read_first:
+  purpose: Compare final bytes to the approved design, spec, flow, logic, and original dirty baseline.
+  core_required:
+    - { path: docs/plans/2026-08-24-pi-global-session-runtime-repair.yaml, why: task contract }
+    - { path: docs/specs/2026-08-24-pi-global-session-runtime-spec.md, why: acceptance requirements }
+    - { path: docs/flow-charts/2026-08-24-pi-global-session-runtime-flow-chart.yaml, why: lifecycle coverage }
+    - { path: docs/logic-maps/2026-08-24-pi-global-session-runtime-logic-map.yaml, why: invariants }
+scope:
+  include_globs: [extensions/**, packages/pi-hermes-memory/**, scripts/**, test/**, docs/**, README.md, CHANGELOG.md, VALIDATION_REPORT.md, SHA256SUMS]
+  exclude_globs: [node_modules/**, .pi/**]
+checklist:
+  - { id: C1, title: Controller state is session/workspace scoped, required: true, evidence: [two-session controller regression] }
+  - { id: C2, title: Conductor shutdown clear events and tools cannot affect foreign sessions, required: true, evidence: [interleaved lifecycle regression] }
+  - { id: C3, title: Goal pending tools receipts queues and proof are session scoped and current, required: true, evidence: [duplicate-id and stale-proof regressions] }
+  - { id: C4, title: Dashboard and model routing retain independent session state, required: true, evidence: [shutdown and failover regressions] }
+  - { id: C5, title: Hermes operations retain immutable initiating project/session context, required: true, evidence: [awaited two-project regression] }
+  - { id: C6, title: Workflow-only blockers are removed while integrity boundaries remain, required: true, evidence: [policy regression matrix] }
+  - { id: C7, title: Bootstrap transactions are locked and rollback fenced, required: true, evidence: [overlap and injected-failure regressions] }
+  - { id: C8, title: Clean install is isolated from real global PI settings, required: true, evidence: [npm run test:clean-install] }
+  - { id: C9, title: Existing dirty baseline is preserved exactly outside the repair delta, required: true, evidence: [baseline-to-final diff and target status] }
+  - { id: C10, title: Full validation and generated checksums pass on final bytes, required: true, evidence: [aggregate command outputs] }
+focused_analysis_pass:
+  user_behavior_breaks: [session close, clear, pause, switch, retry, and concurrent native completion]
+  production_traffic_breaks: [event bursts, map growth, setup contention, database shutdown]
+  weird_data_breaks: [duplicate IDs, foreign events, malformed receipts, unavailable fingerprints]
+  concurrency_time_order_breaks: [late success after failure, shutdown during foreign run, interleaved project activation, stale rollback]
+acceptance_criteria:
+  pass_when:
+    - all_required_checks_pass: true
+    - zero_critical_findings: true
+    - all_findings_remediated_or_explicitly_reported: true
+    - all_risks_converted_to_test_fix_or_residual_entry: true
+verification:
+  commands: [npm run test:unit, npm run validate:all, npm test, npm run test:clean-install, npm run validate:release, node scripts/doctor-portable.mjs, npm run check:checksums, git diff --check]
+result_schema:
+  checklist_item: [id, status, evidence, notes]
+  finding: [id, severity, file, line, impact, reproduction, fix, verification]

@@ -80,7 +80,9 @@ test("release manifest records the immutable published personal ref", async () =
   assert.equal(release.workSafe.branch, "retired");
   assert.equal(release.workSafe.tag, "v4.3.1-work-safe");
   assert.equal(release.workDeltaBaseRef, "v4.3.1");
-  assert.equal(release.candidate.status, "authorized-for-branch-publication");
+  assert.equal(release.candidate.status, "published-to-authorized-branches");
+  assert.match(release.candidate.note, /TradeWithCash2025\/Pi-Agent-setup.*main/);
+  assert.match(release.candidate.note, /ymek\/pi-daedalus.*pi-global-lean-runtime-20260824/);
   assert.equal(release.workDeltaAllowlist.includes("package.json"), true);
   assert.equal(release.workDeltaAllowlist.includes("extensions/work-provider-policy/index.ts"), true);
 });

@@ -17,5 +17,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 done
 
 if [ "$protected" = true ]; then
+  # Git exports repository-local environment to hooks. Clear it before the
+  # parallel test suite creates fixture repositories, or those fixtures can
+  # contend for and mutate this worktree's own index/config.
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX \
+    GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
+    GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_NO_REPLACE_OBJECTS \
+    GIT_REPLACE_REF_BASE GIT_INTERNAL_SUPER_PREFIX GIT_SHALLOW_FILE
   npm test
 fi

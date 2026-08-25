@@ -1,10 +1,20 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPackageJson } from "./lib/package-profile.mjs";
+import {
+  assertSafeManagedPath,
+  inspectPortableInstallLock,
+} from "./lib/portable-install-transaction.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 function readJson(path, label) {
@@ -33,9 +43,32 @@ const keybindingsTemplate = manifest.keybindings
   : undefined;
 const agentDir =
   process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+const defaultAgentDir = resolve(join(homedir(), ".pi", "agent"));
 const settingsPath = join(agentDir, "settings.json");
 const receiptPath = join(agentDir, "portable-install-state.json");
+const lockPath = join(agentDir, ".portable-install.lock");
+const piLensConfigPath =
+  resolve(agentDir) === defaultAgentDir
+    ? join(homedir(), ".pi-lens", "config.json")
+    : join(agentDir, "pi-lens-config.json");
+const managedDigestLabels = [
+  "settings",
+  "preferences",
+  "keybindings",
+  "subagentConfig",
+  "piLensConfig",
+  "hermesMemoryConfig",
+];
 const failures = [];
+function verifySafePath(path, allowedRoot, label) {
+  try {
+    assertSafeManagedPath(path, allowedRoot, label);
+  } catch (error) {
+    failures.push(`unsafe ${label} path: ${String(error)}`);
+    return false;
+  }
+  return true;
+}
 function isSymlink(path) {
   try {
     return lstatSync(path).isSymbolicLink();
@@ -60,6 +93,8 @@ function hasSymlinkComponent(base, candidate) {
 let settings = {};
 if (isSymlink(settingsPath)) {
   failures.push(`symlinked settings are unsafe: ${settingsPath}`);
+} else if (!verifySafePath(settingsPath, agentDir, "settings")) {
+  // The path failure above is the actionable diagnosis.
 } else if (existsSync(settingsPath)) {
   try {
     settings = readJson(settingsPath, "Pi settings");
@@ -67,10 +102,192 @@ if (isSymlink(settingsPath)) {
     failures.push(`invalid settings JSON: ${String(error)}`);
   }
 } else failures.push(`missing settings: ${settingsPath}`);
+const lock = inspectPortableInstallLock(lockPath);
+if (lock.state === "dead")
+  failures.push(
+    `portable installation lock belongs to a dead process incarnation: ${lockPath}`,
+  );
+else if (lock.state === "malformed")
+  failures.push(`portable installation lock is malformed: ${lockPath}`);
+
+verifySafePath(lockPath, agentDir, "portable install lock");
+let receiptPresent = false;
+let liveReceiptMatchesOwner = false;
 if (isSymlink(receiptPath))
   failures.push(`symlinked install receipt is unsafe: ${receiptPath}`);
-else if (existsSync(receiptPath))
-  failures.push(`portable installation is incomplete: ${receiptPath}`);
+else if (!verifySafePath(receiptPath, agentDir, "install receipt")) {
+  // The path failure above is the actionable diagnosis.
+}
+else if (existsSync(receiptPath)) {
+  receiptPresent = true;
+  try {
+    const receipt = readJson(receiptPath, "portable install receipt");
+    const validBase =
+      receipt?.version === 2 &&
+      typeof receipt.transactionId === "string" &&
+      receipt.transactionId.length > 0 &&
+      typeof receipt.fencingToken === "string" &&
+      receipt.fencingToken.length > 0 &&
+      receipt.package === manifest.selfPackage &&
+      typeof receipt.operationFingerprint === "string" &&
+      /^[a-f0-9]{64}$/.test(receipt.operationFingerprint) &&
+      Array.isArray(receipt.externalSideEffects) &&
+      receipt.externalSideEffects.every(
+        (effect) =>
+          effect &&
+          typeof effect.kind === "string" &&
+          typeof effect.command === "string" &&
+          Array.isArray(effect.args) &&
+          effect.args.every((argument) => typeof argument === "string") &&
+          effect.attempted === true &&
+          ["attempted", "succeeded", "failed"].includes(effect.status) &&
+          (effect.status === "attempted"
+            ? effect.succeeded === null
+            : typeof effect.succeeded === "boolean") &&
+          effect.nonRollbackable === true &&
+          (effect.beforeSettingsDigest === null ||
+            /^[a-f0-9]{64}$/.test(effect.beforeSettingsDigest)) &&
+          (effect.afterSettingsDigest === null ||
+            /^[a-f0-9]{64}$/.test(effect.afterSettingsDigest)) &&
+          typeof effect.settingsChanged === "boolean",
+      ) &&
+      typeof receipt.installed === "boolean" &&
+      typeof receipt.startedAt === "string" &&
+      Number.isFinite(Date.parse(receipt.startedAt));
+    const validComplete =
+      receipt?.status === "complete" &&
+      typeof receipt.completedAt === "string" &&
+      Number.isFinite(Date.parse(receipt.completedAt)) &&
+      Date.parse(receipt.completedAt) >= Date.parse(receipt.startedAt) &&
+      receipt.outputDigests &&
+      typeof receipt.outputDigests === "object" &&
+      !Array.isArray(receipt.outputDigests) &&
+      managedDigestLabels.every(
+        (label) =>
+          /^[a-f0-9]{64}$/.test(receipt.outputDigests[label]) ||
+          receipt.outputDigests[label] === null,
+      ) &&
+      receipt.externalSideEffects.every(
+        (effect) => effect.status === "succeeded" && effect.succeeded === true,
+      ) &&
+      [
+        "settingsChanged",
+        "preferencesChanged",
+        "keybindingsChanged",
+        "subagentConfigChanged",
+        "piLensConfigChanged",
+        "hermesMemoryConfigChanged",
+      ].every((field) => typeof receipt[field] === "boolean");
+    const validFailed =
+      receipt?.status === "failed" &&
+      typeof receipt.failedAt === "string" &&
+      Number.isFinite(Date.parse(receipt.failedAt)) &&
+      typeof receipt.error === "string" &&
+      typeof receipt.repairNeeded === "boolean" &&
+      Array.isArray(receipt.rollbackConflicts) &&
+      receipt.rollbackConflicts.every(
+        (conflict) =>
+          conflict &&
+          typeof conflict.path === "string" &&
+          typeof conflict.reason === "string",
+      );
+    if (
+      !validBase ||
+      (receipt.status === "complete" && !validComplete) ||
+      (receipt.status === "failed" && !validFailed) ||
+      !["pending", "complete", "failed"].includes(receipt.status)
+    )
+      failures.push(`portable install receipt is malformed: ${receiptPath}`);
+    else if (receipt.status === "pending") {
+      if (
+        lock.state !== "live" ||
+        lock.owner.token !== receipt.fencingToken ||
+        lock.owner.transactionId !== receipt.transactionId
+      )
+        failures.push(
+          `portable installation has an abandoned pending receipt: ${receiptPath}`,
+        );
+      else liveReceiptMatchesOwner = true;
+    } else if (receipt.status === "failed") {
+      const conflicts = Array.isArray(receipt.rollbackConflicts)
+        ? receipt.rollbackConflicts.length
+        : 0;
+      failures.push(
+        `portable installation failed${conflicts ? ` with ${conflicts} rollback conflict(s)` : ""}: ${receiptPath}`,
+      );
+    } else if (lock.state === "live") {
+      if (
+        lock.owner.token === receipt.fencingToken &&
+        lock.owner.transactionId === receipt.transactionId
+      )
+        liveReceiptMatchesOwner = true;
+      else
+        failures.push(
+          `portable completed receipt does not match the live install owner: ${receiptPath}`,
+        );
+    }
+  } catch (error) {
+    failures.push(`invalid portable install receipt: ${String(error)}`);
+  }
+}
+if (
+  lock.state === "live" &&
+  (!receiptPresent || liveReceiptMatchesOwner)
+)
+  failures.push(
+    `portable installation is in progress; retry after process ${lock.owner.pid} completes`,
+  );
+
+const transactionArtifactPrefixes = [
+  "settings.json",
+  "engineering-stack-preferences.json",
+  "keybindings.json",
+  "config.json",
+  "pi-lens-config.json",
+  "hermes-memory-config.json",
+  "portable-install-state.json",
+];
+function transactionArtifactName(name) {
+  return transactionArtifactPrefixes.some(
+    (prefix) =>
+      (name.startsWith(`${prefix}.claim.`) ||
+        name.startsWith(`${prefix}.stage.`) ||
+        name.startsWith(`${prefix}.rollback-conflict`) ||
+        name.startsWith(`${prefix}.`) && name.endsWith(".conflict.json")),
+  );
+}
+function findTransactionArtifacts(directory, found = []) {
+  let entries;
+  try {
+    entries = readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return found;
+  }
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (path === lockPath) continue;
+    if (transactionArtifactName(entry.name)) found.push(path);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) {
+      findTransactionArtifacts(path, found);
+      continue;
+    }
+  }
+  return found;
+}
+const artifactRoots = [agentDir, dirname(piLensConfigPath)].filter(
+  (path, index, roots) =>
+    roots.findIndex((candidate) => resolve(candidate) === resolve(path)) === index,
+);
+const artifacts = new Set();
+for (const artifactRoot of artifactRoots) {
+  if (!verifySafePath(artifactRoot, artifactRoot, "transaction artifact root"))
+    continue;
+  for (const artifact of findTransactionArtifacts(artifactRoot))
+    artifacts.add(resolve(artifact));
+}
+for (const artifact of artifacts)
+  failures.push(`unresolved portable transaction artifact: ${artifact}`);
 const installedPackages = new Set(
   Array.isArray(settings.packages) ? settings.packages : [],
 );
@@ -224,7 +441,9 @@ if (productionVerification)
 const preferencesPath = join(agentDir, "engineering-stack-preferences.json");
 const keybindingsPath = join(agentDir, "keybindings.json");
 let preferences = {};
-if (isSymlink(preferencesPath))
+if (!verifySafePath(preferencesPath, agentDir, "runtime preferences")) {
+  // The path failure above is the actionable diagnosis.
+} else if (isSymlink(preferencesPath))
   failures.push(`symlinked runtime preferences are unsafe: ${preferencesPath}`);
 else if (!existsSync(preferencesPath))
   failures.push(`missing runtime preferences: ${preferencesPath}`);
@@ -256,7 +475,9 @@ else {
     failures.push("transient model failover must remain enabled");
 }
 if (keybindingsTemplate) {
-  if (isSymlink(keybindingsPath))
+  if (!verifySafePath(keybindingsPath, agentDir, "keybindings")) {
+    // The path failure above is the actionable diagnosis.
+  } else if (isSymlink(keybindingsPath))
     failures.push(`symlinked keybindings are unsafe: ${keybindingsPath}`);
   else if (!existsSync(keybindingsPath))
     failures.push(`missing keybindings: ${keybindingsPath}`);
@@ -321,13 +542,14 @@ function verifyTemplateSubset(actual, expected, label, trail = "") {
     failures.push(`${label} mismatch: ${trail}`);
 }
 
-const defaultAgentDir = resolve(join(homedir(), ".pi", "agent"));
 for (const [manifestKey, path, label] of [
   ["subagentConfig", join(agentDir, "extensions", "subagent", "config.json"), "subagent config"],
-  ["piLensConfig", resolve(agentDir) === defaultAgentDir ? join(homedir(), ".pi-lens", "config.json") : join(agentDir, "pi-lens-config.json"), "Pi Lens config"],
+  ["piLensConfig", piLensConfigPath, "Pi Lens config"],
   ["hermesMemoryConfig", join(agentDir, "hermes-memory-config.json"), "Hermes memory config"],
 ]) {
   if (!manifest[manifestKey]) continue;
+  const allowedRoot = label === "Pi Lens config" ? dirname(path) : agentDir;
+  if (!verifySafePath(path, allowedRoot, label)) continue;
   if (isSymlink(path)) failures.push(`symlinked ${label} is unsafe: ${path}`);
   else if (!existsSync(path)) failures.push(`missing ${label}: ${path}`);
   else

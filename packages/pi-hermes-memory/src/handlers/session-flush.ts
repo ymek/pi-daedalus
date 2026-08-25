@@ -22,6 +22,7 @@ import { collectMessageParts } from "./message-parts.js";
 import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
 import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.js";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
+import { hermesSessionKey } from "../session-identity.js";
 
 function buildDirectFlushUserPrompt(
   store: MemoryStore,
@@ -62,11 +63,14 @@ export function setupSessionFlush(
   projectName: ProjectNameRef = null,
   deps: { runDirectMemoryCompletion?: typeof runDirectMemoryCompletion } = {},
 ): void {
-  let userTurnCount = 0;
+  const userTurnCounts = new Map<string, number>();
   const runDirect = deps.runDirectMemoryCompletion ?? runDirectMemoryCompletion;
 
-  pi.on("message_end", async (event, _ctx) => {
-    if (event.message.role === "user") userTurnCount++;
+  pi.on("message_end", async (event, ctx) => {
+    if (event.message.role === "user") {
+      const key = hermesSessionKey(ctx);
+      userTurnCounts.set(key, (userTurnCounts.get(key) ?? 0) + 1);
+    }
   });
 
   /** Shared flush logic — builds conversation snapshot and saves memories */
@@ -75,7 +79,8 @@ export function setupSessionFlush(
     signal?: AbortSignal,
     timeoutMs = 30000,
   ): Promise<void> {
-    if (userTurnCount < config.flushMinTurns) return;
+    const sessionKey = hermesSessionKey(ctx as ExtensionContext);
+    if ((userTurnCounts.get(sessionKey) ?? 0) < config.flushMinTurns) return;
 
     let entries;
     try {
@@ -85,8 +90,8 @@ export function setupSessionFlush(
     }
 
     const parts = collectMessageParts(entries, config.flushRecentMessages);
-    const activeProjectStore = resolveProjectStore(projectStore);
-    const activeProjectName = resolveProjectName(projectName);
+    const activeProjectStore = resolveProjectStore(projectStore, ctx as ExtensionContext);
+    const activeProjectName = resolveProjectName(projectName, ctx as ExtensionContext);
 
     if (usesDirectTransport(config)) {
       try {
@@ -144,7 +149,10 @@ export function setupSessionFlush(
   // Flush before session shutdown. Pi awaits async session_shutdown handlers
   // before invalidating the session, so await the bounded flush here.
   pi.on("session_shutdown", async (_event, ctx) => {
-    if (!config.flushOnShutdown) return;
-    await flush(ctx, undefined, 10000);
+    try {
+      if (config.flushOnShutdown) await flush(ctx, undefined, 10000);
+    } finally {
+      userTurnCounts.delete(hermesSessionKey(ctx));
+    }
   });
 }
