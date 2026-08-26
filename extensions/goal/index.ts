@@ -29,6 +29,7 @@ import type {
   ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
+import { parse } from "acorn";
 import { Type, type Static } from "typebox";
 import {
   additiveWorkInstruction,
@@ -45,7 +46,6 @@ import {
 import {
   activeGoalForSession,
   authenticatesLiveSessionCapability,
-  completedNativeRunRecorded,
   CONDUCTOR_NATIVE_RECEIPT_EVENT,
   extractGoalSection,
   GOAL_WORKSPACE_BOUND_EVENT,
@@ -70,6 +70,7 @@ import {
   achieveGoalAtomically,
   appendGoalDirective,
   appendGoalTasks,
+  appendGoalTasksAndUpdateState,
   artifactDigest,
   materializeGoalArtifact,
   readStableRegularFile,
@@ -85,6 +86,7 @@ import {
   updateGoalFields,
   withGoalMutationFence,
   type GoalPhase,
+  type GoalTask,
 } from "./state.ts";
 
 export {
@@ -107,6 +109,7 @@ const GoalActionSchema = StringEnum([
   "accept_directive",
   "revise_task_prompt",
   "achieved",
+  "repair_required",
   "blocked",
   "impossible",
   "budget",
@@ -214,6 +217,32 @@ type Fingerprint = { before: string; mutationPossible: boolean };
 
 const STATUS_KEY = "goal-runtime";
 const GOAL_BINDING_ENTRY = "goal-workspace-binding";
+const GOAL_PROMPT_DISPATCH_ENTRY = "goal-subagent-prompt-dispatch";
+const GOAL_WORKFLOW_MIGRATION_ENTRY =
+  "goal-workflow-receipt-migration-boundary";
+
+type GoalPromptDispatchReceipt = Readonly<{
+  version: 1;
+  sessionId: string;
+  goalId: string;
+  workspace: string;
+  toolCallId: string;
+  taskId: string;
+  promptArtifact: string;
+  promptDigest: string;
+  inputDigest: string;
+  mode: "workflow" | "single" | "follow-up";
+  workflowKey?: string;
+  reviewer?: string;
+  createdAt: string;
+}>;
+type GoalPromptDispatchValidation = Readonly<{
+  error?: string;
+  task?: GoalTask;
+  mode?: GoalPromptDispatchReceipt["mode"];
+  workflowKey?: string;
+  reviewer?: string;
+}>;
 const MUTATING_TOOLS = new Set([
   "edit",
   "write",
@@ -258,14 +287,272 @@ const SAFE_SHELL_COMMANDS = new Set([
 // feature as unsafe so a permitted inspection/build prefix cannot smuggle a
 // second command, expansion, redirect, or inline interpreter payload.
 function singleArgv(command: string): string[] | undefined {
-  if (!command || /[\r\n;|&<>`$()\\]/.test(command)) return;
-  const argv = command.trim().split(/\s+/).filter(Boolean);
+  if (!command) return;
+  const argv: string[] = [];
+  let token = "";
+  let tokenStarted = false;
+  let quote: "'" | '"' | undefined;
+  for (const character of command) {
+    if (quote) {
+      if (character === quote) {
+        quote = undefined;
+        tokenStarted = true;
+        continue;
+      }
+      if (character === "\r" || character === "\n") return;
+      // Double quotes still perform expansion and escaping in the shell.
+      // Single quotes are literal and may safely contain shell metacharacters.
+      if (quote === '"' && ["$", "`", "\\"].includes(character))
+        return;
+      token += character;
+      tokenStarted = true;
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      quote = character;
+      tokenStarted = true;
+      continue;
+    }
+    if (/\s/.test(character)) {
+      if (tokenStarted) {
+        argv.push(token);
+        token = "";
+        tokenStarted = false;
+      }
+      continue;
+    }
+    if (["\r", "\n", ";", "|", "&", "<", ">", "`", "$", "(", ")", "\\"].includes(character))
+      return;
+    token += character;
+    tokenStarted = true;
+  }
+  if (quote || !tokenStarted && argv.length === 0) return;
+  if (tokenStarted) argv.push(token);
+  if (argv.some((arg) => arg === "--eval")) return;
+  return argv;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object")
+    return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value))
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map(
+      (key) =>
+        `${JSON.stringify(key)}:${canonicalJson(record[key])}`,
+    )
+    .join(",")}}`;
+}
+
+function toolInputDigest(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+type PromptDispatchBinding = Readonly<{
+  mode: GoalPromptDispatchReceipt["mode"];
+  promptText: string;
+  workflowKey?: string;
+  reviewer?: string;
+}>;
+
+function astStaticString(value: unknown): string | undefined {
+  const node = objectRecord(value);
+  if (node?.type === "Literal" && typeof node.value === "string")
+    return node.value;
   if (
-    !argv.length ||
-    argv.some((arg) => arg.startsWith("-") && arg === "--eval")
+    node?.type === "TemplateLiteral" &&
+    Array.isArray(node.expressions) &&
+    node.expressions.length === 0 &&
+    Array.isArray(node.quasis) &&
+    node.quasis.length === 1
+  ) {
+    const cooked = objectRecord(objectRecord(node.quasis[0])?.value)?.cooked;
+    return typeof cooked === "string" ? cooked : undefined;
+  }
+  return;
+}
+
+function astMemberName(value: unknown): string | undefined {
+  const member = objectRecord(value);
+  if (member?.type !== "MemberExpression") return;
+  const property = objectRecord(member.property);
+  if (member.computed === true) return astStaticString(property);
+  return property?.type === "Identifier" && typeof property.name === "string"
+    ? property.name
+    : undefined;
+}
+
+function astObjectStaticString(
+  value: unknown,
+  name: string,
+): string | undefined {
+  const object = objectRecord(value);
+  if (object?.type !== "ObjectExpression" || !Array.isArray(object.properties))
+    return;
+  if (
+    object.properties.some((candidate) => {
+      const property = objectRecord(candidate);
+      return (
+        property?.type !== "Property" ||
+        property.kind !== "init" ||
+        property.computed === true
+      );
+    })
   )
     return;
-  return argv;
+  const matches = object.properties.filter((candidate) => {
+    const property = objectRecord(candidate);
+    if (property?.type !== "Property" || property.kind !== "init") return false;
+    const key = objectRecord(property.key);
+    return property.computed === true
+      ? astStaticString(key) === name
+      : (key?.type === "Identifier" && key.name === name) ||
+          astStaticString(key) === name;
+  });
+  if (matches.length !== 1) return;
+  return astStaticString(objectRecord(matches[0])?.value);
+}
+
+function authenticatedWorkflowChildConfig(value: unknown): boolean {
+  const object = objectRecord(value);
+  if (object?.type !== "ObjectExpression" || !Array.isArray(object.properties))
+    return false;
+  const allowed = new Set(["agent", "task", "model", "thinking"]);
+  const names = new Set<string>();
+  for (const candidate of object.properties) {
+    const property = objectRecord(candidate);
+    if (
+      property?.type !== "Property" ||
+      property.kind !== "init" ||
+      property.computed === true
+    )
+      return false;
+    const key = objectRecord(property.key);
+    const name =
+      key?.type === "Identifier" && typeof key.name === "string"
+        ? key.name
+        : astStaticString(key);
+    if (!name || !allowed.has(name) || names.has(name)) return false;
+    names.add(name);
+    if (
+      ["agent", "task", "model", "thinking"].includes(name) &&
+      astStaticString(property.value) === undefined
+    )
+      return false;
+  }
+  return names.has("agent") && names.has("task");
+}
+
+function workflowPromptDispatchBinding(
+  workflowScript: string,
+): PromptDispatchBinding | undefined {
+  let program: unknown;
+  try {
+    program = parse(workflowScript, {
+      ecmaVersion: "latest",
+      allowReturnOutsideFunction: true,
+    });
+  } catch {
+    return;
+  }
+  const runCalls: SessionEntryRecord[] = [];
+  let invalidRunReference = false;
+  const visit = (value: unknown, parent?: SessionEntryRecord): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, parent);
+      return;
+    }
+    const node = objectRecord(value);
+    if (!node || typeof node.type !== "string") return;
+    if (node.type === "MemberExpression") {
+      const owner = objectRecord(node.object);
+      if (owner?.type === "Identifier" && owner.name === "runs") {
+        const member = astMemberName(node);
+        if (member === "all") invalidRunReference = true;
+        if (
+          member === "run" &&
+          !(
+            parent?.type === "CallExpression" &&
+            parent.callee === value
+          )
+        )
+          invalidRunReference = true;
+      }
+    }
+    if (node.type === "CallExpression") {
+      const callee = objectRecord(node.callee);
+      const owner = objectRecord(callee?.object);
+      if (
+        callee?.type === "MemberExpression" &&
+        owner?.type === "Identifier" &&
+        owner.name === "runs" &&
+        astMemberName(callee) === "run"
+      )
+        runCalls.push(node);
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (["start", "end", "loc", "range"].includes(key)) continue;
+      if (child && typeof child === "object") visit(child, node);
+    }
+  };
+  visit(program);
+  if (invalidRunReference || runCalls.length !== 1) return;
+  const args = runCalls[0].arguments;
+  if (!Array.isArray(args) || args.length !== 2) return;
+  if (!authenticatedWorkflowChildConfig(args[1])) return;
+  const workflowKey = astStaticString(args[0]);
+  const reviewer = astObjectStaticString(args[1], "agent");
+  const promptText = astObjectStaticString(args[1], "task");
+  if (!workflowKey || !reviewer || !promptText) return;
+  return { mode: "workflow", workflowKey, reviewer, promptText };
+}
+
+function promptDispatchBinding(
+  input: Record<string, unknown>,
+): PromptDispatchBinding | undefined {
+  if (typeof input.workflowScript === "string")
+    return workflowPromptDispatchBinding(input.workflowScript);
+  if (typeof input.action === "string") {
+    if (
+      ["resume", "steer"].includes(input.action) &&
+      typeof input.message === "string"
+    )
+      return { mode: "follow-up", promptText: input.message };
+    return;
+  }
+  if (typeof input.agent === "string" && typeof input.task === "string")
+    return {
+      mode: "single",
+      promptText: input.task,
+      reviewer: input.agent,
+    };
+  return;
+}
+
+function promptDispatchInputDigest(value: unknown): string {
+  const input = objectRecord(value);
+  const binding = input ? promptDispatchBinding(input) : undefined;
+  if (!input || !binding) return toolInputDigest(value);
+  // Model routing may add model/thinking or rewrite those same static fields
+  // into a workflow after this extension's hook. The absent and exact standard
+  // control policy are semantically identical; every other control value stays
+  // in the digest so a later hook cannot mutate it behind the receipt.
+  const normalizedInput: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(input)) {
+    if (["workflowScript", "model", "thinking", "control"].includes(key))
+      continue;
+    normalizedInput[key] = item;
+  }
+  normalizedInput.control = validGoalSubagentControl(input.control)
+    ? "goal-standard-control-v1"
+    : input.control;
+  return toolInputDigest({
+    input: normalizedInput,
+    binding,
+  });
 }
 
 const LOCAL_RUNNERS = new Set([
@@ -297,7 +584,7 @@ const EXPECTED_LOCAL_RUNNER_PACKAGES: Readonly<Record<string, readonly string[]>
   vitest: ["vitest"],
 };
 const VALIDATION_SCRIPT_PATH =
-  /(?:^|[._/-])(?:audit|build|check|evals?|lint|test|typecheck|validate|validation|verify)(?:[._/-]|$)/i;
+  /(?:^|[._/-])(?:audit|build|check|evals?|lint|tests?|typecheck|validate|validation|verify)(?:[._/-]|$)/i;
 const MAX_SCRIPT_DEPTH = 12;
 
 function packageScripts(cwd: string): Record<string, string> | undefined {
@@ -347,15 +634,86 @@ function localNodeValidation(argv: readonly string[], cwd: string): boolean {
     )
   )
     return false;
-  if (argv[1] === "--test") return true;
-  const script = argv[1];
+  const testIndex = argv.indexOf("--test", 1);
+  if (
+    testIndex >= 1 &&
+    argv
+      .slice(1, testIndex)
+      .every((arg) => arg === "--experimental-strip-types") &&
+    argv
+      .slice(testIndex + 1)
+      .every(
+        (arg) =>
+          arg === "--experimental-strip-types" || !arg.startsWith("-"),
+      )
+  )
+    return true;
+  let scriptIndex = 1;
+  while (argv[scriptIndex] === "--experimental-strip-types")
+    scriptIndex += 1;
+  const script = argv[scriptIndex];
   if (!script || script.startsWith("-")) return false;
   const absolute = resolve(cwd, script);
   const root = `${resolve(cwd)}${sep}`;
   if (absolute !== resolve(cwd) && !absolute.startsWith(root)) return false;
   return (
-    VALIDATION_SCRIPT_PATH.test(script) || argv.slice(2).includes("--check")
+    VALIDATION_SCRIPT_PATH.test(script) ||
+    argv.slice(scriptIndex + 1).includes("--check")
   );
+}
+
+function exactWorkspacePrefix(
+  prefix: string,
+  cwd: string,
+): string | undefined {
+  try {
+    const requested = resolve(cwd, prefix);
+    const metadata = lstatSync(requested);
+    if (!metadata.isDirectory() || metadata.isSymbolicLink()) return;
+    const canonicalRequested = realpathSync(requested);
+    const canonicalWorkspace = realpathSync(resolve(cwd));
+    if (
+      requested !== canonicalRequested ||
+      canonicalRequested !== canonicalWorkspace
+    )
+      return;
+    return canonicalRequested;
+  } catch {
+    return;
+  }
+}
+
+function npmCommandContext(
+  argv: readonly string[],
+  cwd: string,
+): { args: readonly string[]; cwd: string } | undefined {
+  const args = argv.slice(1);
+  const retained: string[] = [];
+  let prefix: string | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--") {
+      retained.push(...args.slice(index));
+      break;
+    }
+    if (arg === "--prefix") {
+      if (prefix !== undefined || !args[index + 1]) return;
+      prefix = args[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--prefix=")) {
+      if (prefix !== undefined) return;
+      prefix = arg.slice("--prefix=".length);
+      if (!prefix) return;
+      continue;
+    }
+    if (arg === "--silent" || arg === "-s") continue;
+    retained.push(arg);
+  }
+  if (prefix === undefined) return { args: retained, cwd };
+  const exact = exactWorkspacePrefix(prefix, cwd);
+  return exact ? { args: retained, cwd: exact } : undefined;
 }
 
 function authenticatedRunnerCommand(
@@ -445,12 +803,25 @@ function classifyLocalCommand(
   if (executable === "swift") return ["build", "test"].includes(args[0] ?? "");
   if (executable === "dotnet") return ["build", "test"].includes(args[0] ?? "");
   if (!["npm", "pnpm", "yarn", "bun"].includes(executable)) return false;
+  const commandContext =
+    executable === "npm"
+      ? npmCommandContext([command, ...args], cwd)
+      : { args, cwd };
+  if (!commandContext) return false;
+  const packageArgs = commandContext.args;
   let scriptName: string | undefined;
-  if (args[0] === "run") scriptName = args[1];
-  else if (args[0] === "test") scriptName = "test";
-  else if (["pnpm", "yarn", "bun"].includes(executable)) scriptName = args[0];
+  if (packageArgs[0] === "run") scriptName = packageArgs[1];
+  else if (packageArgs[0] === "test") scriptName = "test";
+  else if (["pnpm", "yarn", "bun"].includes(executable))
+    scriptName = packageArgs[0];
   if (!scriptName || !/^[A-Za-z0-9:._-]+$/.test(scriptName)) return false;
-  return declaredPackageScript(cwd, scriptName, scripts, stack, depth + 1);
+  return declaredPackageScript(
+    commandContext.cwd,
+    scriptName,
+    commandContext.cwd === cwd ? scripts : packageScripts(commandContext.cwd),
+    stack,
+    depth + 1,
+  );
 }
 
 function classifyScriptBody(
@@ -498,13 +869,19 @@ function safeBuildCommand(command: string, cwd: string): boolean {
   if (!argv) return false;
   if (argv[0] === "node") return localNodeValidation(argv, cwd);
   if (["npm", "pnpm", "yarn", "bun"].includes(argv[0])) {
-    if (argv[1] === "test") {
-      return declaredPackageScript(cwd, "test");
+    const commandContext =
+      argv[0] === "npm"
+        ? npmCommandContext(argv, cwd)
+        : { args: argv.slice(1), cwd };
+    if (!commandContext) return false;
+    const args = commandContext.args;
+    if (args[0] === "test") {
+      return declaredPackageScript(commandContext.cwd, "test");
     }
-    if (argv[1] === "run" && argv[2])
-      return declaredPackageScript(cwd, argv[2]);
-    if (["pnpm", "yarn", "bun"].includes(argv[0]) && argv[1])
-      return declaredPackageScript(cwd, argv[1]);
+    if (args[0] === "run" && args[1])
+      return declaredPackageScript(commandContext.cwd, args[1]);
+    if (["pnpm", "yarn", "bun"].includes(argv[0]) && args[0])
+      return declaredPackageScript(commandContext.cwd, args[0]);
     return false;
   }
   if (argv[0] === "cargo")
@@ -517,6 +894,18 @@ function safeBuildCommand(command: string, cwd: string): boolean {
     (argv[0] === "python" && argv[1] === "-m" &&
       ["pytest", "ruff", "mypy"].includes(argv[2] ?? ""))
   );
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function sameCanonicalDirectory(left: string, right: string): boolean {
+  try {
+    return realpathSync(resolve(left)) === realpathSync(resolve(right));
+  } catch {
+    return false;
+  }
 }
 
 function extensionRuntimePath(relativePath: string): boolean {
@@ -772,6 +1161,11 @@ export async function transitionGoalPause(
   const sourceRevision =
     Number(snapshot.fields.source_revision ?? "0") +
     (changedWhilePaused ? 1 : 0);
+  const resumedPhase = ["validate", "review", "double-check", "complete"].includes(
+    snapshot.phase,
+  )
+    ? "execute"
+    : snapshot.phase;
   await updateGoalFields(
     cwd,
     snapshot.revision,
@@ -784,11 +1178,12 @@ export async function transitionGoalPause(
       last_verdict: "not_yet",
       ...(changedWhilePaused
         ? {
+            phase: resumedPhase,
             source_revision: sourceRevision,
             validated_revision: -1,
             reviewed_revision: -1,
             double_checked_revision: -1,
-            review_round: 0,
+            double_check_started: false,
             source_fingerprint: currentFingerprint ?? "",
             last_reason: `resumed after source changed or became unverifiable; downstream evidence invalidated at revision ${sourceRevision}`,
           }
@@ -826,7 +1221,7 @@ function goalContext(
     snapshot.originalRequest.length <= 2000
       ? snapshot.originalRequest
       : `${snapshot.originalRequest.slice(0, 1600)}\n… [directive truncated; canonical bytes remain in ${snapshot.path}]`;
-  return `[SYSTEM GOAL RUNTIME]\nAuthoritative directive:\n${directive}\n\nphase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"} · checklistRevision=${snapshot.fields.checklist_revision ?? "0"} · planApproved=${snapshot.fields.plan_approved ?? "false"} · promptCouncil=${snapshot.fields.prompt_council ?? "optional"} · reviewMode=${snapshot.fields.review_mode ?? "final-only"} · qualityRound=${snapshot.fields.review_round ?? "0"} · doubleCheckStarted=${snapshot.fields.double_check_started ?? "false"} · artifactDirectory=${join(dirname(snapshot.path), "artifacts")}.\nUse goal_gate for transitions; prose cannot complete the goal. When a completed child returns an authoritative output path, supply that exact path directly to goal_gate. Never copy, rewrite, or summarize child evidence before supplying it. Derive missing MUST requirements only when they are necessary for the requested observable result or safety; do not broaden product scope. Inspect logical invariants, callers, negative paths, integration wiring, and relevant simplicity/cohesion/duplication risks. Prompt council is skipped unless research_ready explicitly marks it required. Source edits remain available throughout the workflow; every byte change invalidates downstream proof. Do not relaunch completed work or create a second controller. Final-only review is the default. The double-check phase must run the expanded double-check skill; any repair rolls the phase back to fresh validation and review.`;
+  return `[SYSTEM GOAL RUNTIME]\nAuthoritative directive:\n${directive}\n\nphase=${snapshot.phase} · revision=${snapshot.revision} · sourceRevision=${snapshot.fields.source_revision ?? "0"} · checklistRevision=${snapshot.fields.checklist_revision ?? "0"} · planApproved=${snapshot.fields.plan_approved ?? "false"} · promptCouncil=${snapshot.fields.prompt_council ?? "optional"} · reviewMode=${snapshot.fields.review_mode ?? "final-only"} · qualityRound=${snapshot.fields.review_round ?? "0"} · doubleCheckStarted=${snapshot.fields.double_check_started ?? "false"} · artifactDirectory=${join(dirname(snapshot.path), "artifacts")}.\nUse goal_gate for transitions; prose cannot complete the goal. When a completed child returns an authoritative output path, supply that exact path directly to goal_gate. Never copy, rewrite, or summarize child evidence before supplying it. Derive missing MUST requirements only when they are necessary for the requested observable result or safety; do not broaden product scope. Inspect logical invariants, callers, negative paths, integration wiring, and relevant simplicity/cohesion/duplication risks. Prompt council is skipped unless research_ready explicitly marks it required. Source edits remain available throughout the workflow; every byte change invalidates downstream proof. Do not relaunch completed work or create a second controller. Final-only review is the default. Use repair_required for a repairable review finding and reserve blocked for a concrete external unlock. The double-check phase must run the expanded double-check skill; any repair rolls the phase back to fresh validation and review.`;
 }
 
 async function continueActiveGoal(
@@ -1671,34 +2066,69 @@ function recordLiveNativeReceipt(value: unknown): void {
 async function nativeRunRecorded(
   ctx: ExtensionContext,
   runId: string,
+  reviewer?: string,
 ): Promise<boolean> {
   const currentSession = sessionIdentity(ctx);
-  const goalId = nativeReceiptGoalId(ctx);
+  const goal = activeGoalForSession(ctx.cwd, currentSession);
+  const goalId = goal ? goalIdentity(goal.fields) : "";
   if (!goalId) return false;
   const liveStatus = liveNativeRunStatus
     .get(liveSessionId(ctx))
     ?.get(nativeReceiptKey(goalId, runId));
-  if (liveStatus) return liveStatus === "complete";
-  if (
-    completedNativeRunRecorded(
-      ctx.sessionManager.getEntries(),
-      currentSession,
-      goalId,
-      runId,
-    )
-  )
-    return true;
+  if (liveStatus === "failed") return false;
+  let tasks: GoalTask[] = [];
   try {
     const checklist = await readGoalChecklist(ctx.cwd, currentSession);
-    return checklist.lanes.some(
-      (lane) =>
-        lane.nativeRunId === runId &&
-        lane.nativeReceiptStatus === "complete" &&
-        Boolean(lane.nativeReceiptEventKey),
+    tasks = checklist.items;
+    const receiptLanes = checklist.lanes.filter(
+      (lane) => lane.nativeRunId === runId && lane.nativeReceiptEventKey,
     );
+    if (receiptLanes.length > 0) {
+      const authenticatedReceipts = receiptLanes.filter(
+        (lane) =>
+          lane.eventKeys.includes(lane.nativeReceiptEventKey!) &&
+          ((lane.nativeReceiptStatus === "complete" &&
+            ["terminal", "accepted"].includes(lane.state)) ||
+            (lane.nativeReceiptStatus === "failed" &&
+              lane.state === "failed")),
+      );
+      if (
+        authenticatedReceipts.some(
+          (lane) => lane.nativeReceiptStatus === "failed",
+        )
+      )
+        return false;
+      if (receiptLanes.length !== 1 || authenticatedReceipts.length !== 1)
+        return false;
+      const [receipt] = authenticatedReceipts;
+      return (
+        receipt!.nativeReceiptStatus === "complete" &&
+        (!reviewer || receipt!.agent === reviewer)
+      );
+    }
+  } catch {
+    // A missing or invalid checklist cannot authenticate a native run. A
+    // prompt-bound workflow receipt may still be independently provable below.
+  }
+  if (!reviewer) return false;
+  let workspace: string;
+  try {
+    workspace = realpathSync(ctx.cwd);
   } catch {
     return false;
   }
+  return (
+    (await completedWorkflowChildRunStatus(
+      ctx.sessionManager.getEntries(),
+      goal.fields.started_at,
+      currentSession,
+      goalId,
+      workspace,
+      tasks,
+      runId,
+      reviewer,
+    )) === true
+  );
 }
 
 async function requireIndependentReview(
@@ -1711,7 +2141,7 @@ async function requireIndependentReview(
       item.reviewer &&
       item.runId &&
       !["parent", "self", "writer"].includes(item.reviewer.toLowerCase()) &&
-      (await nativeRunRecorded(ctx, item.runId))
+      (await nativeRunRecorded(ctx, item.runId, item.reviewer))
     ) {
       review = item;
       break;
@@ -1733,6 +2163,301 @@ function objectRecord(value: unknown): SessionEntryRecord | undefined {
 
 function sessionEntryMessage(entry: unknown): SessionEntryRecord | undefined {
   return objectRecord(objectRecord(entry)?.message);
+}
+
+function sessionEntryTimestamp(entry: unknown): number | undefined {
+  const record = objectRecord(entry);
+  const message = sessionEntryMessage(entry);
+  const value = record?.timestamp ?? message?.timestamp;
+  const timestamp =
+    typeof value === "number"
+      ? value
+      : typeof value === "string"
+        ? Date.parse(value)
+        : Number.NaN;
+  return Number.isFinite(timestamp) ? timestamp : undefined;
+}
+
+function workflowMigrationBoundaryTime(
+  entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
+  goalStartedAt: string | undefined,
+  currentSession: string,
+  goalId: string,
+  workspace: string,
+): number | undefined {
+  const startedAt = Date.parse(goalStartedAt ?? "");
+  if (!Number.isFinite(startedAt)) return;
+  let boundary: number | undefined;
+  for (const entry of entries) {
+    const record = objectRecord(entry);
+    if (
+      record?.type !== "custom" ||
+      record.customType !== GOAL_WORKFLOW_MIGRATION_ENTRY
+    )
+      continue;
+    const data = objectRecord(record.data);
+    const entryCreatedAt = sessionEntryTimestamp(entry);
+    const declaredCreatedAt =
+      typeof data?.createdAt === "string"
+        ? Date.parse(data.createdAt)
+        : Number.NaN;
+    if (
+      data?.version !== 1 ||
+      data.sessionId !== currentSession ||
+      data.goalId !== goalId ||
+      data.workspace !== workspace ||
+      !Number.isFinite(entryCreatedAt) ||
+      !Number.isFinite(declaredCreatedAt) ||
+      Math.abs(entryCreatedAt - declaredCreatedAt) > 5_000
+    )
+      continue;
+    const createdAt = Math.min(entryCreatedAt, declaredCreatedAt);
+    if (createdAt < startedAt) continue;
+    boundary = boundary === undefined ? createdAt : Math.min(boundary, createdAt);
+  }
+  return boundary;
+}
+
+async function completedWorkflowChildRunStatus(
+  entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
+  goalStartedAt: string | undefined,
+  currentSession: string,
+  goalId: string,
+  workspace: string,
+  tasks: readonly GoalTask[],
+  childRunId: string,
+  reviewer: string,
+): Promise<boolean | undefined> {
+  const startedAt = Date.parse(goalStartedAt ?? "");
+  if (!Number.isFinite(startedAt)) return;
+  const migrationBoundary = workflowMigrationBoundaryTime(
+    entries,
+    goalStartedAt,
+    currentSession,
+    goalId,
+    workspace,
+  );
+  const launchCalls = new Map<
+    string,
+    { input: SessionEntryRecord; digest: string; timestamp: number }
+  >();
+  const ambiguousCalls = new Set<string>();
+  for (const entry of entries) {
+    const record = objectRecord(entry);
+    const timestamp = sessionEntryTimestamp(entry);
+    const message = sessionEntryMessage(entry);
+    if (
+      timestamp === undefined ||
+      timestamp < startedAt ||
+      record?.type !== "message" ||
+      message?.role !== "assistant" ||
+      !Array.isArray(message.content)
+    )
+      continue;
+    for (const value of message.content) {
+      const call = objectRecord(value);
+      if (
+        call?.type !== "toolCall" ||
+        call.name !== "subagent" ||
+        typeof call.id !== "string" ||
+        !objectRecord(call.arguments)
+      )
+        continue;
+      if (launchCalls.has(call.id)) {
+        ambiguousCalls.add(call.id);
+        launchCalls.delete(call.id);
+        continue;
+      }
+      if (!ambiguousCalls.has(call.id))
+        launchCalls.set(call.id, {
+          input: objectRecord(call.arguments)!,
+          digest: promptDispatchInputDigest(call.arguments),
+          timestamp,
+        });
+    }
+  }
+  const approvedCalls = new Map<
+    string,
+    {
+      timestamp: number;
+      workflowKey: string;
+      reviewer: string;
+      taskId: string;
+      promptArtifact: string;
+      promptDigest: string;
+    }
+  >();
+  for (const entry of entries) {
+    const record = objectRecord(entry);
+    if (
+      record?.type !== "custom" ||
+      record.customType !== GOAL_PROMPT_DISPATCH_ENTRY
+    )
+      continue;
+    const data = objectRecord(record.data);
+    const receiptTimestamp = sessionEntryTimestamp(entry);
+    const call =
+      typeof data?.toolCallId === "string"
+        ? launchCalls.get(data.toolCallId)
+        : undefined;
+    const task = tasks.find((item) => item.id === data?.taskId);
+    const binding = call ? promptDispatchBinding(call.input) : undefined;
+    if (
+      data?.version !== 1 ||
+      data.sessionId !== currentSession ||
+      data.goalId !== goalId ||
+      data.workspace !== workspace ||
+      receiptTimestamp === undefined ||
+      receiptTimestamp < startedAt ||
+      !call ||
+      call.timestamp > receiptTimestamp ||
+      data.inputDigest !== call.digest ||
+      data.mode !== "workflow" ||
+      binding?.mode !== "workflow" ||
+      typeof binding.workflowKey !== "string" ||
+      typeof binding.reviewer !== "string" ||
+      data.workflowKey !== binding.workflowKey ||
+      data.reviewer !== binding.reviewer ||
+      task?.promptArtifact !== data.promptArtifact ||
+      task.promptDigest !== data.promptDigest ||
+      !binding.promptText.includes(task.id) ||
+      !binding.promptText.includes(task.promptArtifact) ||
+      !binding.promptText.includes(task.promptDigest)
+    )
+      continue;
+    approvedCalls.set(data.toolCallId as string, {
+      timestamp: receiptTimestamp,
+      workflowKey: binding.workflowKey,
+      reviewer: binding.reviewer,
+      taskId: task.id,
+      promptArtifact: task.promptArtifact,
+      promptDigest: task.promptDigest,
+    });
+  }
+  const outerRuns = new Map<
+    string,
+    {
+      migrated: boolean;
+      timestamp: number;
+      workflowKey?: string;
+      reviewer?: string;
+      taskId?: string;
+      promptArtifact?: string;
+      promptDigest?: string;
+    }
+  >();
+  const ambiguousOuterRuns = new Set<string>();
+  let sawSuccess = false;
+  let sawFailure = false;
+  for (const entry of entries) {
+    const record = objectRecord(entry);
+    const timestamp = sessionEntryTimestamp(entry);
+    if (timestamp === undefined || timestamp < startedAt) continue;
+    const message = sessionEntryMessage(entry);
+    if (record?.type !== "message" || !message) continue;
+    if (
+      message.role !== "toolResult" ||
+      message.isError === true ||
+      typeof message.toolCallId !== "string"
+    )
+      continue;
+    const details = objectRecord(message.details);
+    if (
+      message.toolName === "subagent" &&
+      launchCalls.has(message.toolCallId) &&
+      details?.mode === "workflow" &&
+      typeof details.runId === "string" &&
+      details.runId
+    ) {
+      const launch = launchCalls.get(message.toolCallId)!;
+      if (launch.timestamp > timestamp) continue;
+      const approval = approvedCalls.get(message.toolCallId);
+      const migrated =
+        !approval &&
+        migrationBoundary !== undefined &&
+        launch.timestamp < migrationBoundary &&
+        timestamp < migrationBoundary;
+      if (approval && approval.timestamp > timestamp) continue;
+      if (!approval && !migrated) continue;
+      if (outerRuns.has(details.runId)) {
+        ambiguousOuterRuns.add(details.runId);
+        outerRuns.delete(details.runId);
+      } else if (!ambiguousOuterRuns.has(details.runId)) {
+        outerRuns.set(details.runId, {
+          migrated,
+          timestamp,
+          workflowKey: approval?.workflowKey,
+          reviewer: approval?.reviewer,
+          taskId: approval?.taskId,
+          promptArtifact: approval?.promptArtifact,
+          promptDigest: approval?.promptDigest,
+        });
+      }
+      continue;
+    }
+    if (
+      message.toolName !== "subagent_wait" ||
+      !Array.isArray(details?.completions)
+    )
+      continue;
+    for (const value of details.completions) {
+      const completion = objectRecord(value);
+      if (
+        completion?.mode !== "workflow" ||
+        typeof completion.runId !== "string" ||
+        !outerRuns.has(completion.runId) ||
+        !Array.isArray(completion.results)
+      )
+        continue;
+      const outer = outerRuns.get(completion.runId)!;
+      if (timestamp < outer.timestamp) continue;
+      if (!outer.migrated && completion.results.length !== 1) continue;
+      for (const resultValue of completion.results) {
+        const result = objectRecord(resultValue);
+        if (result?.runId !== childRunId || result.agent !== reviewer) continue;
+        if (
+          !outer.migrated &&
+          ((result.workflowKey !== undefined &&
+            result.workflowKey !== outer.workflowKey) ||
+            result.agent !== outer.reviewer)
+        )
+          continue;
+        const successful =
+          completion.state === "complete" &&
+          completion.success === true &&
+          result.success === true &&
+          result.outputState === "present";
+        if (!successful) {
+          sawFailure = true;
+          continue;
+        }
+        if (!outer.migrated) {
+          const kind = `task-${outer.taskId ?? ""}`;
+          try {
+            await validateArtifacts(
+              workspace,
+              [
+                {
+                  summary: "authenticated reviewer task prompt",
+                  kind,
+                  artifact: outer.promptArtifact,
+                  digest: outer.promptDigest,
+                },
+              ],
+              [kind],
+              currentSession,
+            );
+          } catch {
+            sawFailure = true;
+            continue;
+          }
+        }
+        sawSuccess = true;
+      }
+    }
+  }
+  if (sawFailure) return false;
+  return sawSuccess ? true : undefined;
 }
 
 function sessionEntryText(entry: unknown): string {
@@ -2282,6 +3007,34 @@ async function validateArtifacts(
   }
 }
 
+async function validateTaskPromptReceipts(
+  cwd: string,
+  tasks: NonNullable<GoalGateInput["tasks"]>,
+  currentSession: string,
+): Promise<void> {
+  for (const task of tasks) {
+    if (
+      (task.promptArtifact && !task.promptDigest) ||
+      (!task.promptArtifact && task.promptDigest)
+    )
+      throw new Error(`Task ${task.id} has an incomplete prompt receipt.`);
+    if (task.promptArtifact && task.promptDigest)
+      await validateArtifacts(
+        cwd,
+        [
+          {
+            summary: task.text,
+            kind: `task-${task.id}`,
+            artifact: task.promptArtifact,
+            digest: task.promptDigest,
+          },
+        ],
+        [`task-${task.id}`],
+        currentSession,
+      );
+  }
+}
+
 function requirePhase(current: GoalPhase, expected: GoalPhase): void {
   if (current !== expected)
     throw new Error(
@@ -2310,7 +3063,11 @@ async function applyGoalGate(
     throw new Error(
       "Goal is paused; resume it before recording phase or terminal gates.",
     );
-  if (snapshot.status !== "active")
+  const blockedReviewRepair =
+    snapshot.status === "blocked" &&
+    input.action === "add_tasks" &&
+    ["review", "double-check"].includes(snapshot.phase);
+  if (snapshot.status !== "active" && !blockedReviewRepair)
     throw new Error(`Goal is terminal: ${snapshot.status}.`);
   snapshot = await requireFreshSourceProof(snapshot, ctx, input.action);
   const proofCommitCheck = freshSourceCommitCheck(snapshot, ctx, input.action);
@@ -2324,29 +3081,48 @@ async function applyGoalGate(
 
   if (input.action === "add_tasks") {
     if (!input.tasks?.length) throw new Error("add_tasks requires tasks.");
-    const next = await appendGoalTasks(
-      ctx.cwd,
-      checklist.revision,
-      input.tasks.map(({ id, text, priority, source, allowedPaths }) => ({
-        id,
-        text,
-        priority,
-        source,
-        allowedPaths,
-      })),
-      sessionId(ctx),
-    );
-    snapshot = await updateGoalFields(
+    await validateTaskPromptReceipts(ctx.cwd, input.tasks, sessionId(ctx));
+    const openMust = input.tasks.some((task) => {
+      if (task.priority !== "MUST") return false;
+      const existing = checklist.items.find((item) => item.id === task.id);
+      return (
+        !existing ||
+        existing.status !== "PROVEN" ||
+        existing.evidenceRevision !== sourceRevision
+      );
+    });
+    const repairLoop =
+      openMust &&
+      ["validate", "review", "double-check", "complete"].includes(
+        snapshot.phase,
+      );
+    const result = await appendGoalTasksAndUpdateState(
       ctx.cwd,
       snapshot.revision,
+      checklist.revision,
+      input.tasks,
       {
-        checklist_revision: next.revision,
-        last_gate: "add_tasks",
+        ...(repairLoop
+          ? {
+              status: "active",
+              phase: "execute",
+              validated_revision: -1,
+              reviewed_revision: -1,
+              double_checked_revision: -1,
+              double_check_started: false,
+              last_verdict: "not_yet",
+            }
+          : {}),
+        last_gate: repairLoop ? "review_repair_added" : "add_tasks",
         last_reason: input.summary,
       },
       sessionId(ctx),
+      {
+        mutationAllowed,
+        allowBlockedRepair: blockedReviewRepair && repairLoop,
+      },
     );
-    return snapshot;
+    return result.snapshot;
   }
 
   if (input.action === "accept_directive") {
@@ -2428,6 +3204,39 @@ async function applyGoalGate(
       {
         checklist_revision: next.revision,
         last_gate: "revise_task_prompt",
+        last_reason: input.summary,
+      },
+      sessionId(ctx),
+    );
+  }
+
+  if (input.action === "repair_required") {
+    if (!["review", "double-check"].includes(snapshot.phase))
+      throw new Error(
+        "repair_required is valid only for a repairable review or double-check finding.",
+      );
+    const persistedCritical = Number(
+      snapshot.fields.unresolved_critical ?? "0",
+    );
+    return updateGoalFields(
+      ctx.cwd,
+      snapshot.revision,
+      {
+        status: "active",
+        phase: "execute",
+        validated_revision: -1,
+        reviewed_revision: -1,
+        double_checked_revision: -1,
+        double_check_started: false,
+        unresolved_critical: Math.max(
+          1,
+          input.unresolvedCritical ?? 0,
+          Number.isInteger(persistedCritical) && persistedCritical >= 0
+            ? persistedCritical
+            : 0,
+        ),
+        last_gate: "review_repair_required",
+        last_verdict: "not_yet",
         last_reason: input.summary,
       },
       sessionId(ctx),
@@ -2523,8 +3332,8 @@ async function applyGoalGate(
       !experts[0]?.runId ||
       !experts[1]?.runId ||
       experts[0].runId === experts[1].runId ||
-      !(await nativeRunRecorded(ctx, experts[0].runId)) ||
-      !(await nativeRunRecorded(ctx, experts[1].runId))
+      !(await nativeRunRecorded(ctx, experts[0].runId, experts[0].reviewer)) ||
+      !(await nativeRunRecorded(ctx, experts[1].runId, experts[1].reviewer))
     )
       throw new Error(
         "Distinct completed native domain-genius and prompt-engineering-expert runs are required.",
@@ -2570,39 +3379,15 @@ async function applyGoalGate(
         throw new Error(
           `Goal plan must preserve promoted queue task ID ${item.id}.`,
         );
-    for (const task of input.tasks ?? []) {
-      if (
-        (task.promptArtifact && !task.promptDigest) ||
-        (!task.promptArtifact && task.promptDigest)
-      )
-        throw new Error(`Task ${task.id} has an incomplete prompt receipt.`);
-      if (task.promptArtifact && task.promptDigest)
-        await validateArtifacts(
-          ctx.cwd,
-          [
-            {
-              summary: task.text,
-              kind: `task-${task.id}`,
-              artifact: task.promptArtifact,
-              digest: task.promptDigest,
-            },
-          ],
-          [`task-${task.id}`],
-          sessionId(ctx),
-        );
-    }
+    await validateTaskPromptReceipts(
+      ctx.cwd,
+      input.tasks ?? [],
+      sessionId(ctx),
+    );
     const next = await appendGoalTasks(
       ctx.cwd,
       checklist.revision,
-      (input.tasks ?? []).map(
-        ({ id, text, priority, source, allowedPaths }) => ({
-          id,
-          text,
-          priority,
-          source,
-          allowedPaths,
-        }),
-      ),
+      input.tasks ?? [],
       sessionId(ctx),
     );
     await updateGoalChecklist(
@@ -2676,7 +3461,7 @@ async function applyGoalGate(
           lane.acceptedRevision !== sourceRevision ||
           lane.promptArtifact !== task.promptArtifact ||
           lane.promptDigest !== task.promptDigest ||
-          !(await nativeRunRecorded(ctx, lane.nativeRunId)))
+          !(await nativeRunRecorded(ctx, lane.nativeRunId, lane.agent)))
       )
         throw new Error(
           `Task ${id} lane acceptance is stale or not bound to its native run/prompt receipt.`,
@@ -2704,7 +3489,9 @@ async function applyGoalGate(
         checklist_revision: next.revision,
         last_gate: "increment_complete",
         last_reason: input.summary,
-        unresolved_critical: input.unresolvedCritical ?? 0,
+        ...(input.unresolvedCritical !== undefined
+          ? { unresolved_critical: input.unresolvedCritical }
+          : {}),
       },
       sessionId(ctx),
       undefined,
@@ -2714,6 +3501,10 @@ async function applyGoalGate(
 
   if (input.action === "execution_complete") {
     requirePhase(snapshot.phase, "execute");
+    if (Number(snapshot.fields.unresolved_critical ?? "0") !== 0)
+      throw new Error(
+        "Execution cannot finish while a critical review finding remains unresolved.",
+      );
     const current = await readGoalChecklist(ctx.cwd, sessionId(ctx));
     if (
       current.items.some(
@@ -2776,9 +3567,28 @@ async function applyGoalGate(
     requirePhase(snapshot.phase, "review");
     if (input.sourceRevision !== undefined && input.sourceRevision !== sourceRevision)
       throw new Error("Review is stale for the current source revision.");
-    await requireIndependentReview(evidence, ctx);
-    if ((input.unresolvedCritical ?? 0) !== 0)
+    const current = await readGoalChecklist(ctx.cwd, sessionId(ctx));
+    if (
+      current.items.some(
+        (item) =>
+          item.priority === "MUST" &&
+          (item.status !== "PROVEN" ||
+            item.evidenceRevision !== sourceRevision),
+      )
+    )
+      throw new Error(
+        "Every MUST task must have current-revision proof before review passes.",
+      );
+    if (Number(snapshot.fields.validated_revision) !== sourceRevision)
+      throw new Error(
+        "Review cannot pass without current-revision validation.",
+      );
+    if (
+      Number(snapshot.fields.unresolved_critical ?? "0") !== 0 ||
+      (input.unresolvedCritical ?? 0) !== 0
+    )
       throw new Error("Review cannot pass with unresolved critical defects.");
+    await requireIndependentReview(evidence, ctx);
     const reviewRound = Number(snapshot.fields.review_round ?? "0") + 1;
     if (!Number.isInteger(reviewRound) || reviewRound < 1)
       throw new Error("Review round state is invalid.");
@@ -2808,6 +3618,29 @@ async function applyGoalGate(
       );
     if (input.sourceRevision !== undefined && input.sourceRevision !== sourceRevision)
       throw new Error("Double-check is stale for the current source revision.");
+    if (
+      Number(snapshot.fields.validated_revision) !== sourceRevision ||
+      Number(snapshot.fields.reviewed_revision) !== sourceRevision
+    )
+      throw new Error(
+        "Double-check cannot pass without current validation and review.",
+      );
+    const current = await readGoalChecklist(ctx.cwd, sessionId(ctx));
+    if (
+      current.items.some(
+        (item) =>
+          item.priority === "MUST" &&
+          (item.status !== "PROVEN" ||
+            item.evidenceRevision !== sourceRevision),
+      )
+    )
+      throw new Error(
+        "Every MUST task must have current-revision proof before double-check passes.",
+      );
+    if (Number(snapshot.fields.unresolved_critical ?? "0") !== 0)
+      throw new Error(
+        "Double-check cannot pass with unresolved critical defects.",
+      );
     // The dedicated review phase already requires a fresh independent run.
     // The expanded double-check skill proves the final bytes with a rerunnable
     // command and must not launch a second ceremonial reviewer.
@@ -3015,7 +3848,7 @@ function runtimeArtifactWrite(
   cwd: string,
   currentSession: string,
 ): boolean {
-  if (!MUTATING_TOOLS.has(event.toolName)) return false;
+  if (!mutationToolCall(event)) return false;
   const path = (event.input as { path?: unknown }).path;
   if (typeof path !== "string") return false;
   const target = resolve(cwd, path);
@@ -3032,6 +3865,34 @@ function runtimeArtifactWrite(
   )
     return false;
   return canonicalDescendant(target, artifactRoot);
+}
+
+async function immutableTaskPromptWrite(
+  event: ToolCallEvent,
+  cwd: string,
+  currentSession: string,
+): Promise<boolean> {
+  if (!runtimeArtifactWrite(event, cwd, currentSession)) return false;
+  const path = (event.input as { path?: unknown }).path;
+  if (typeof path !== "string") return false;
+  const target = resolve(cwd, path);
+  const checklist = await readGoalChecklist(cwd, currentSession);
+  return checklist.items.some((task) => {
+    if (!task.promptArtifact || !task.promptDigest) return false;
+    const prompt = resolve(cwd, task.promptArtifact);
+    if (target === prompt) return true;
+    try {
+      const targetMetadata = lstatSync(target);
+      const promptMetadata = lstatSync(prompt);
+      return (
+        (targetMetadata.dev === promptMetadata.dev &&
+          targetMetadata.ino === promptMetadata.ino) ||
+        realpathSync(target) === realpathSync(prompt)
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 function allowedPath(
@@ -3136,36 +3997,116 @@ function pendingFingerprintKey(
 async function validateSubagentPromptReceipt(
   event: ToolCallEvent,
   ctx: ExtensionContext,
-): Promise<string | undefined> {
-  if (event.toolName !== "subagent") return;
+  snapshot: Awaited<ReturnType<typeof readGoalSnapshot>>,
+): Promise<GoalPromptDispatchValidation> {
+  if (event.toolName !== "subagent") return {};
   const input = event.input as Record<string, unknown>;
   const action = typeof input.action === "string" ? input.action : undefined;
-  if (action && !["resume", "steer"].includes(action)) return;
+  if (action && !["resume", "steer"].includes(action)) return {};
+  if (
+    [
+      "worktree",
+      "gate",
+      "acceptance",
+      "output",
+      "outputFile",
+      "outputPath",
+      "workspace",
+    ].some((key) => input[key] !== undefined)
+  )
+    return {
+      error:
+        "Prompt-receipted /goal delegation cannot override worktree, gate, acceptance, output, or workspace routing.",
+    };
+  if (
+    input.cwd !== undefined &&
+    (typeof input.cwd !== "string" ||
+      !sameCanonicalDirectory(ctx.cwd, resolve(ctx.cwd, input.cwd)))
+  )
+    return {
+      error:
+        "Prompt-receipted /goal delegation must use the authenticated bound goal workspace.",
+    };
+  if (!validGoalSubagentControl(input.control))
+    return {
+      error:
+        "Prompt-receipted /goal delegation requires the standard runtime control policy.",
+    };
   const checklist = await readGoalChecklist(ctx.cwd, sessionId(ctx));
+  const sourceRevision = Number(snapshot.fields.source_revision ?? "0");
   const receiptTasks = checklist.items.filter(
-    (task) => task.promptArtifact && task.promptDigest,
+    (task) =>
+      task.promptArtifact &&
+      task.promptDigest &&
+      (task.status !== "PROVEN" ||
+        task.evidenceRevision !== sourceRevision),
   );
-  if (receiptTasks.length === 0) return;
-  const serialized = JSON.stringify(input);
+  if (receiptTasks.length === 0)
+    return {
+      error:
+        "Active /goal delegation requires an actionable checklist task with an immutable task prompt receipt before dispatch.",
+    };
+  const binding = promptDispatchBinding(input);
+  if (!binding)
+    return {
+      error:
+        "Prompt-receipted /goal workflows require exactly one static runs.run child with literal key, agent, and task fields; direct single-child launches require literal agent and task fields.",
+    };
   for (const task of receiptTasks) {
     const promptArtifact = task.promptArtifact!;
     const promptDigest = task.promptDigest!;
     if (
-      !serialized.includes(task.id) ||
-      !serialized.includes(promptArtifact) ||
-      !serialized.includes(promptDigest)
+      !binding.promptText.includes(task.id) ||
+      !binding.promptText.includes(promptArtifact) ||
+      !binding.promptText.includes(promptDigest)
     )
       continue;
     const path = resolve(ctx.cwd, promptArtifact);
-    if ((await artifactDigest(path)) === promptDigest) return;
+    if ((await artifactDigest(path)) === promptDigest)
+      return {
+        task,
+        mode: binding.mode,
+        workflowKey: binding.workflowKey,
+        reviewer: binding.reviewer,
+      };
   }
-  return "Active /goal delegation requires a current taskId, prompt artifact path, and matching SHA-256 digest from the immutable checklist revision.";
+  return {
+    error:
+      "Active /goal delegation requires a current taskId, prompt artifact path, and matching SHA-256 digest from the immutable checklist revision.",
+  };
+}
+
+function validGoalSubagentControl(value: unknown): boolean {
+  if (value === undefined) return true;
+  const control = objectRecord(value);
+  if (!control) return false;
+  const expected: Record<string, unknown> = {
+    enabled: true,
+    needsAttentionAfterMs: 120000,
+    activeNoticeAfterMs: 180000,
+    activeNoticeAfterTurns: 24,
+    activeNoticeAfterTokens: 120000,
+    failedToolAttemptsBeforeAttention: 3,
+    notifyOn: ["active_long_running", "needs_attention"],
+    notifyChannels: ["event"],
+  };
+  return (
+    Object.keys(control).length === Object.keys(expected).length &&
+    Object.entries(expected).every(([key, expectedValue]) =>
+      Array.isArray(expectedValue)
+        ? Array.isArray(control[key]) &&
+          canonicalJson(control[key]) === canonicalJson(expectedValue)
+        : control[key] === expectedValue,
+    )
+  );
 }
 
 async function goalToolCall(
   event: ToolCallEvent,
   ctx: ExtensionContext,
   pending: Map<string, Fingerprint>,
+  executionCwd = ctx.cwd,
+  recordPromptDispatch?: (receipt: GoalPromptDispatchReceipt) => void,
 ) {
   if (reservedGoalControlWrite(event, ctx.cwd, sessionId(ctx)))
     return {
@@ -3180,6 +4121,12 @@ async function goalToolCall(
     return;
   }
   if (!goalBelongsToSession(snapshot.fields, sessionId(ctx))) return;
+  if (await immutableTaskPromptWrite(event, ctx.cwd, sessionId(ctx)))
+    return {
+      block: true,
+      reason:
+        "Accepted task prompt artifacts are immutable; create new content-addressed prompt bytes and use the supported task-prompt revision or repair path.",
+    };
   if (snapshot.status !== "active") {
     if (snapshot.status === "paused") {
       if (event.toolName === "bash" || mutationToolCall(event))
@@ -3204,9 +4151,41 @@ async function goalToolCall(
         "Goal state/checklist control files are extension-owned and cannot be edited by tools.",
     };
   if (event.toolName === "subagent") {
-    if (snapshot.phase === "execute") {
-      const promptReceiptError = await validateSubagentPromptReceipt(event, ctx);
-      if (promptReceiptError) return { block: true, reason: promptReceiptError };
+    if (
+      ["execute", "validate", "review", "double-check", "complete"].includes(
+        snapshot.phase,
+      )
+    ) {
+      const promptReceipt = await validateSubagentPromptReceipt(
+        event,
+        ctx,
+        snapshot,
+      );
+      if (promptReceipt.error)
+        return { block: true, reason: promptReceipt.error };
+      if (promptReceipt.task) {
+        if (!recordPromptDispatch)
+          return {
+            block: true,
+            reason:
+              "Active /goal delegation could not durably record its prompt receipt.",
+          };
+        recordPromptDispatch({
+          version: 1,
+          sessionId: sessionId(ctx),
+          goalId: goalIdentity(snapshot.fields),
+          workspace: realpathSync(ctx.cwd),
+          toolCallId: event.toolCallId,
+          taskId: promptReceipt.task.id,
+          promptArtifact: promptReceipt.task.promptArtifact!,
+          promptDigest: promptReceipt.task.promptDigest!,
+          inputDigest: promptDispatchInputDigest(event.input),
+          mode: promptReceipt.mode!,
+          workflowKey: promptReceipt.workflowKey,
+          reviewer: promptReceipt.reviewer,
+          createdAt: new Date().toISOString(),
+        });
+      }
     }
   }
   const command =
@@ -3244,6 +4223,12 @@ async function goalToolCall(
       mutationPossible,
     });
   }
+  if (
+    typeof command === "string" &&
+    !sameCanonicalDirectory(ctx.cwd, executionCwd)
+  )
+    (event.input as { command: string }).command =
+      `cd -- ${shellQuote(realpathSync(ctx.cwd))} && ${command}`;
 }
 
 async function goalToolResult(
@@ -3706,9 +4691,28 @@ export default function goalExtension(pi: ExtensionAPI): void {
         ctx.ui.setStatus(STATUS_KEY, undefined);
         return;
       }
+      const workspace = realpathSync(goalCtx.cwd);
+      const currentGoalId = goalIdentity(snapshot.fields);
+      if (
+        snapshot.status === "active" &&
+        workflowMigrationBoundaryTime(
+          entries,
+          snapshot.fields.started_at,
+          sessionId(goalCtx),
+          currentGoalId,
+          workspace,
+        ) === undefined
+      )
+        pi.appendEntry(GOAL_WORKFLOW_MIGRATION_ENTRY, {
+          version: 1,
+          sessionId: sessionId(goalCtx),
+          goalId: currentGoalId,
+          workspace,
+          createdAt: new Date().toISOString(),
+        });
       retainCurrentGoalNativeReceipts(
         currentLiveSession,
-        goalIdentity(snapshot.fields),
+        currentGoalId,
       );
       if (snapshot.fields.creation_request_id)
         workspaceBindingRequests.set(
@@ -3813,7 +4817,13 @@ export default function goalExtension(pi: ExtensionAPI): void {
     try {
       return await withGoalMutationFence(fence.live, async () => {
         requireLiveGoalOperation(fence);
-        const result = await goalToolCall(event, contextFor(ctx), pending);
+        const result = await goalToolCall(
+          event,
+          contextFor(ctx),
+          pending,
+          ctx.cwd,
+          (receipt) => pi.appendEntry(GOAL_PROMPT_DISPATCH_ENTRY, receipt),
+        );
         requireLiveGoalOperation(fence);
         return result;
       });

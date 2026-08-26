@@ -318,43 +318,6 @@ function authenticateGoalWorkspaceBinding(
   }
 }
 
-export function completedNativeRunRecorded(
-  entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
-  currentSession: string,
-  goalId: string,
-  runId: string,
-): boolean {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (
-      entry.type !== "custom" ||
-      entry.customType !== "conductor-native-receipt"
-    )
-      continue;
-    const data = entry.data as
-      | {
-          status?: unknown;
-          runIds?: unknown;
-          sessionId?: unknown;
-          goalId?: unknown;
-          eventKey?: unknown;
-        }
-      | undefined;
-    if (
-      data?.sessionId !== currentSession ||
-      data?.goalId !== goalId ||
-      typeof data.eventKey !== "string" ||
-      data.eventKey.length === 0 ||
-      !Array.isArray(data.runIds) ||
-      !data.runIds.includes(runId) ||
-      !["complete", "failed"].includes(String(data.status))
-    )
-      continue;
-    return data.status === "complete";
-  }
-  return false;
-}
-
 export function goalWorkspaceBindingRecord(
   entries: ReturnType<ExtensionContext["sessionManager"]["getEntries"]>,
   currentSession: string,

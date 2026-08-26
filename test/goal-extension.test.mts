@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -18,7 +26,11 @@ import {
   readTaskLedger,
 } from "../extensions/shared/task-manager.ts";
 import { withFileLock } from "../extensions/shared/file-lock.ts";
-import { createOrReadGoal } from "../extensions/goal/state.ts";
+import {
+  createOrReadGoal,
+  readGoalSnapshot,
+  updateGoalFields,
+} from "../extensions/goal/state.ts";
 
 type HandlerMap = Record<string, (...args: unknown[]) => unknown>;
 
@@ -153,6 +165,7 @@ function activeState(
     "last_progress_gate: plan_ready",
     "last_verdict: not_yet",
     "last_reason: verification pending",
+    'started_at: "2026-08-23T00:00:00.000Z"',
     'updated_at: "2026-08-23T00:00:00.000Z"',
     "---",
     "",
@@ -381,6 +394,252 @@ test("non-Git goals invalidate evidence when source changes while paused", async
     assert.equal(fields.double_checked_revision, "-1");
   } finally {
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("resume preserves early lifecycle phases while invalidating changed source proof", async () => {
+  for (const phase of ["intake", "research", "prompt", "plan"] as const) {
+    const cwd = await mkdtemp(join(tmpdir(), `pi-goal-resume-${phase}-`));
+    try {
+      const h = harness();
+      const ctx = context(cwd);
+      await h.commands.goal.handler(`preserve ${phase}`, ctx);
+      const goal = await readGoalSnapshot(cwd, "/tmp/pi-goal-session.jsonl");
+      await updateGoalFields(
+        cwd,
+        goal.revision,
+        {
+          phase,
+          validated_revision: 0,
+          reviewed_revision: 0,
+          double_checked_revision: 0,
+          double_check_started: true,
+        },
+        "/tmp/pi-goal-session.jsonl",
+      );
+      await h.commands.goal.handler("pause", ctx);
+      await writeFile(join(cwd, "changed-while-paused.txt"), "changed\n");
+      await h.commands.goal.handler("resume", ctx);
+      const resumed = await readGoalSnapshot(
+        cwd,
+        "/tmp/pi-goal-session.jsonl",
+      );
+      assert.equal(resumed.status, "active");
+      assert.equal(resumed.phase, phase);
+      assert.equal(resumed.fields.source_revision, "1");
+      assert.equal(resumed.fields.validated_revision, "-1");
+      assert.equal(resumed.fields.reviewed_revision, "-1");
+      assert.equal(resumed.fields.double_checked_revision, "-1");
+      assert.equal(resumed.fields.double_check_started, "false");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
+test("resume returns changed late-phase goals to execution before accepting new proof", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-goal-resume-review-"));
+  try {
+    const h = harness();
+    const ctx = context(cwd);
+    await h.commands.goal.handler("repair stale review safely", ctx);
+    const goal = await readGoalSnapshot(cwd, "/tmp/pi-goal-session.jsonl");
+    await updateGoalFields(cwd, goal.revision, {
+      phase: "review",
+      validated_revision: 0,
+      reviewed_revision: 0,
+      double_checked_revision: 0,
+      review_round: 4,
+      double_check_started: true,
+    }, "/tmp/pi-goal-session.jsonl");
+    await h.commands.goal.handler("pause", ctx);
+    await writeFile(join(cwd, "changed-during-review.txt"), "new source bytes\n");
+    await h.commands.goal.handler("resume", ctx);
+    const resumed = await readGoalSnapshot(cwd, "/tmp/pi-goal-session.jsonl");
+    assert.equal(resumed.status, "active");
+    assert.equal(resumed.phase, "execute");
+    assert.equal(resumed.fields.validated_revision, "-1");
+    assert.equal(resumed.fields.reviewed_revision, "-1");
+    assert.equal(resumed.fields.double_checked_revision, "-1");
+    assert.equal(resumed.fields.double_check_started, "false");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("goal-approved targeted tests execute from the bound workspace, not the session cwd", async () => {
+  const ambient = await mkdtemp(join(tmpdir(), "pi-goal-bound-bash-home-"));
+  const repository = await mkdtemp(join(tmpdir(), "pi goal bound bash repo "));
+  const outside = await mkdtemp(join(tmpdir(), "pi-goal-bound-bash-outside-"));
+  const sessionFile = "/tmp/pi-goal-bound-bash-session.jsonl";
+  try {
+    await mkdir(join(repository, "test"), { recursive: true });
+    await writeFile(
+      join(repository, "test", "cwd.test.mjs"),
+      `import assert from "node:assert/strict";\nimport test from "node:test";\ntest("bound cwd", () => assert.equal(process.cwd(), ${JSON.stringify(await realpath(repository))}));\n`,
+    );
+    await writeFile(
+      join(repository, "package.json"),
+      `${JSON.stringify({ scripts: {
+        "test:unit": "node --test test/cwd.test.mjs",
+        "test:nested": "npm --prefix . run test:unit",
+      } })}\n`,
+    );
+    await writeFile(
+      join(outside, "package.json"),
+      `${JSON.stringify({ scripts: { "test:unit": "node --test" } })}\n`,
+    );
+    await createOrReadGoal(repository, "Run the focused test", sessionFile, {
+      requestId: "bound-test",
+      workspaceRoot: repository,
+    });
+    const h = harness();
+    const entries = [
+      {
+        type: "custom",
+        customType: "goal-workspace-binding",
+        data: {
+          version: 1,
+          sessionId: sessionFile,
+          workspace: await realpath(repository),
+          requestId: "bound-test",
+        },
+      },
+    ];
+    const runtimeCtx = context(ambient, [], sessionFile, undefined, entries);
+    const childEnv = { ...process.env };
+    delete childEnv.NODE_TEST_CONTEXT;
+    const targetedInput = {
+      command: "node --experimental-strip-types --test test/cwd.test.mjs",
+    };
+    const targeted = await h.handlers.tool_call(
+      { toolName: "bash", toolCallId: "bound-node-test", input: targetedInput },
+      runtimeCtx,
+    );
+    assert.equal(targeted, undefined);
+    assert.match(targetedInput.command, /^cd -- /);
+    execFileSync("/bin/sh", ["-lc", targetedInput.command], {
+      cwd: ambient,
+      env: childEnv,
+    });
+
+    const reorderedNodeInput = {
+      command: "node --test --experimental-strip-types test/cwd.test.mjs",
+    };
+    const reorderedNode = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "bound-node-reordered-options",
+        input: reorderedNodeInput,
+      },
+      runtimeCtx,
+    );
+    assert.equal(reorderedNode, undefined);
+    execFileSync("/bin/sh", ["-lc", reorderedNodeInput.command], {
+      cwd: ambient,
+      env: childEnv,
+    });
+
+    const npmInput = {
+      command: `npm --prefix '${await realpath(repository)}' run test:unit`,
+    };
+    const npmTest = await h.handlers.tool_call(
+      { toolName: "bash", toolCallId: "bound-npm-test", input: npmInput },
+      runtimeCtx,
+    );
+    assert.equal(npmTest, undefined);
+    execFileSync("/bin/sh", ["-lc", npmInput.command], {
+      cwd: ambient,
+      env: childEnv,
+    });
+
+    for (const [toolCallId, command] of [
+      [
+        "bound-npm-trailing-prefix",
+        `npm run test:unit --prefix '${await realpath(repository)}'`,
+      ],
+      [
+        "bound-npm-options-before-prefix",
+        `npm --silent --prefix '${await realpath(repository)}' run test:unit`,
+      ],
+      [
+        "bound-npm-nested-prefix",
+        `npm --prefix '${await realpath(repository)}' run test:nested`,
+      ],
+    ] as const) {
+      const orderedInput = { command };
+      const ordered = await h.handlers.tool_call(
+        { toolName: "bash", toolCallId, input: orderedInput },
+        runtimeCtx,
+      );
+      assert.equal(ordered, undefined);
+      execFileSync("/bin/sh", ["-lc", orderedInput.command], {
+        cwd: ambient,
+        env: childEnv,
+      });
+    }
+
+    const outsidePrefix = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "outside-prefix",
+        input: {
+          command: `npm --prefix '${await realpath(outside)}' run test:unit`,
+        },
+      },
+      runtimeCtx,
+    );
+    assert.equal(outsidePrefix.block, true);
+    const emptyPrefix = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "empty-prefix",
+        input: { command: "npm --prefix= run test:unit" },
+      },
+      runtimeCtx,
+    );
+    assert.equal(emptyPrefix.block, true);
+    const linkedPrefix = join(ambient, "repository-link");
+    await symlink(await realpath(repository), linkedPrefix, "dir");
+    const symlinkPrefix = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "symlink-prefix",
+        input: { command: `npm --prefix '${linkedPrefix}' run test:unit` },
+      },
+      runtimeCtx,
+    );
+    assert.equal(symlinkPrefix.block, true);
+    const injectedNode = await h.handlers.tool_call(
+      {
+        toolName: "bash",
+        toolCallId: "injected-node",
+        input: { command: "node --experimental-strip-types --test --require ./inject.cjs" },
+      },
+      runtimeCtx,
+    );
+    assert.equal(injectedNode.block, true);
+    for (const [toolCallId, command] of [
+      ["node-loader", "node --test --loader ./inject.mjs"],
+      [
+        "node-experimental-loader",
+        "node --test --experimental-loader=./inject.mjs",
+      ],
+    ] as const) {
+      const injectedLoader = await h.handlers.tool_call(
+        {
+          toolName: "bash",
+          toolCallId,
+          input: { command },
+        },
+        runtimeCtx,
+      );
+      assert.equal(injectedLoader.block, true);
+    }
+  } finally {
+    await rm(ambient, { recursive: true, force: true });
+    await rm(repository, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
   }
 });
 

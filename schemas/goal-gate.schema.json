@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["action", "summary"],
   "properties": {
-    "action": { "enum": ["contract_ready", "research_ready", "prompts_ready", "plan_ready", "increment_complete", "execution_complete", "validation_passed", "review_passed", "double_check_passed", "add_tasks", "accept_directive", "revise_task_prompt", "achieved", "blocked", "impossible", "budget"] },
+    "action": { "enum": ["contract_ready", "research_ready", "prompts_ready", "plan_ready", "increment_complete", "execution_complete", "validation_passed", "review_passed", "double_check_passed", "add_tasks", "accept_directive", "revise_task_prompt", "achieved", "repair_required", "blocked", "impossible", "budget"] },
     "summary": { "type": "string", "minLength": 1 },
     "contract": {
       "type": "object",

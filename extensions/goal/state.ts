@@ -11,7 +11,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
   extractGoalSection,
   goalSessionStatePath,
@@ -60,6 +60,17 @@ export type GoalTask = {
   promptArtifact?: string;
   promptDigest?: string;
 };
+
+export type GoalTaskInput = Pick<
+  GoalTask,
+  | "id"
+  | "text"
+  | "priority"
+  | "source"
+  | "allowedPaths"
+  | "promptArtifact"
+  | "promptDigest"
+>;
 
 export type GoalLane = {
   taskId: string;
@@ -135,6 +146,88 @@ export type GoalContract = {
 
 const FRONTMATTER_VERSION = 2;
 const mutationFences = new AsyncLocalStorage<() => boolean>();
+type GoalLockLease = { active: boolean };
+const goalLockScopes = new AsyncLocalStorage<
+  ReadonlyMap<string, GoalLockLease>
+>();
+const MAX_GOAL_STATE_BYTES = 16 * 1024 * 1024;
+const MAX_GOAL_CHECKLIST_BYTES = 64 * 1024 * 1024;
+const MAX_GOAL_TRANSACTION_BYTES =
+  3 * (MAX_GOAL_STATE_BYTES + MAX_GOAL_CHECKLIST_BYTES) + 64 * 1024;
+const GOAL_STATUSES = new Set<GoalStatus>([
+  "active",
+  "paused",
+  "achieved",
+  "blocked",
+  "impossible",
+  "budget",
+  "cleared",
+]);
+const GOAL_PHASES = new Set<GoalPhase>([
+  "intake",
+  "research",
+  "prompt",
+  "plan",
+  "execute",
+  "validate",
+  "review",
+  "double-check",
+  "complete",
+]);
+const GOAL_TASK_PRIORITIES = new Set<GoalTask["priority"]>([
+  "MUST",
+  "SHOULD",
+  "OPTIONAL",
+]);
+const GOAL_TASK_SOURCES = new Set<GoalTask["source"]>([
+  "original",
+  "derived",
+  "user",
+  "scope-change",
+]);
+const GOAL_TASK_STATUSES = new Set<GoalTaskStatus>([
+  "UNKNOWN",
+  "PROVEN",
+  "PARTIAL",
+  "MISSING",
+  "BLOCKED",
+]);
+
+type GoalTaskStateTransaction = Readonly<{
+  schemaVersion: 1;
+  kind: "append-goal-tasks-and-update-state";
+  transactionId: string;
+  createdAt: string;
+  identity: Readonly<{
+    conversationId: string;
+    originalRequestSha256: string;
+    startedAt: string;
+  }>;
+  expected: Readonly<{
+    stateRevision: number;
+    stateDigest: string;
+    checklistRevision: number;
+    checklistDigest: string | null;
+  }>;
+  next: Readonly<{
+    stateRevision: number;
+    stateDigest: string;
+    stateText: string;
+    checklistRevision: number;
+    checklistDigest: string;
+    checklistText: string;
+  }>;
+}>;
+
+export function goalTaskStateTransactionPath(
+  cwd: string,
+  currentSession: string,
+): string {
+  return join(
+    dirname(goalStatePath(cwd, currentSession)),
+    ".task-state-transaction.json",
+  );
+}
 
 /**
  * Bind every state-file commit in an asynchronous goal operation to its live
@@ -156,6 +249,15 @@ function activeMutationFence(
 
 export function sha256(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function requireBoundedGoalText(
+  text: string,
+  maxBytes: number,
+  label: string,
+): void {
+  if (Buffer.byteLength(text, "utf8") > maxBytes)
+    throw new Error(`${label} exceeds the ${maxBytes}-byte runtime limit.`);
 }
 
 function quote(value: string): string {
@@ -185,12 +287,49 @@ async function withGoalLock<T>(
   if (fence && !fence())
     throw new Error("Goal mutation fenced by a retired live session.");
   const statePath = goalSessionStatePath(cwd, currentSession);
-  const lock = join(dirname(statePath), ".runtime.lock");
+  await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+  const canonicalDirectory = realpathSync(dirname(statePath));
+  const scopeKey = join(canonicalDirectory, basename(statePath));
+  if (goalLockScopes.getStore()?.get(scopeKey)?.active)
+    throw new Error(
+      "Nested goal mutation is not allowed while the session runtime lock is active.",
+    );
+  const lock = join(canonicalDirectory, ".runtime.lock");
   return withFileLock(lock, async () => {
-    if (fence && !fence())
-      throw new Error("Goal mutation fenced by a retired live session.");
-    return work();
+    const lease: GoalLockLease = { active: true };
+    const scopes = new Map(goalLockScopes.getStore() ?? []);
+    scopes.set(scopeKey, lease);
+    try {
+      return await goalLockScopes.run(scopes, async () => {
+        if (fence && !fence())
+          throw new Error("Goal mutation fenced by a retired live session.");
+        await mutationFences.run(
+          () => true,
+          () => recoverGoalTaskStateTransactionLocked(cwd, currentSession),
+        );
+        if (fence && !fence())
+          throw new Error("Goal mutation fenced by a retired live session.");
+        return work();
+      });
+    } finally {
+      // AsyncLocalStorage also propagates into detached callbacks. Invalidate
+      // the shared lease before withFileLock releases so late work cannot
+      // mistake inherited context for current lock ownership.
+      lease.active = false;
+    }
   });
+}
+
+function activeGoalLockLease(cwd: string, currentSession: string): boolean {
+  const statePath = goalSessionStatePath(cwd, currentSession);
+  let scopeKey = resolve(statePath);
+  try {
+    scopeKey = join(realpathSync(dirname(statePath)), basename(statePath));
+  } catch {
+    // The lock path may not exist yet. No active canonical lease can exist for
+    // an absent session directory, so the resolved fallback remains safe.
+  }
+  return goalLockScopes.getStore()?.get(scopeKey)?.active === true;
 }
 
 async function atomicWrite(
@@ -226,6 +365,379 @@ async function atomicWrite(
     // After a successful rename the source no longer exists; after a failed
     // rename this removes only our uniquely named unpublished staging file.
     await rm(temporary, { force: true });
+  }
+}
+
+function parseGoalSnapshotDocument(path: string, text: string): GoalSnapshot {
+  const fields = parseGoalFrontmatter(text);
+  const originalRequest = extractGoalSection(text, "Original request");
+  if (!originalRequest) throw new Error("Goal state has no Original request.");
+  const revision = numericField(fields, "revision");
+  const status = (fields.status ?? "blocked") as GoalStatus;
+  const phase = (fields.phase ?? "intake") as GoalPhase;
+  if (
+    (fields.revision !== undefined &&
+      (!/^\d+$/.test(fields.revision) || !Number.isSafeInteger(revision))) ||
+    !GOAL_STATUSES.has(status) ||
+    !GOAL_PHASES.has(phase)
+  )
+    throw new Error(`Invalid goal state at ${path}.`);
+  return {
+    path,
+    text,
+    fields,
+    revision,
+    status,
+    phase,
+    originalRequest,
+  };
+}
+
+async function readGoalSnapshotRaw(
+  cwd: string,
+  currentSession: string,
+): Promise<GoalSnapshot> {
+  const path = goalStatePath(cwd, currentSession);
+  return parseGoalSnapshotDocument(path, await readFile(path, "utf8"));
+}
+
+function parseGoalChecklistDocument(
+  path: string,
+  text: string,
+): GoalChecklist {
+  let value: GoalChecklist;
+  try {
+    value = JSON.parse(text) as GoalChecklist;
+  } catch (error) {
+    throw new Error(`Invalid goal checklist JSON at ${path}: ${String(error)}`);
+  }
+  if (
+    value.schemaVersion !== 1 ||
+    !Number.isInteger(value.revision) ||
+    value.revision < 0 ||
+    !Array.isArray(value.items)
+  )
+    throw new Error(`Invalid goal checklist at ${path}.`);
+  const ids = new Set<string>();
+  for (const item of value.items) {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      typeof item.id !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(item.id) ||
+      ids.has(item.id) ||
+      typeof item.text !== "string" ||
+      !item.text.trim() ||
+      !GOAL_TASK_PRIORITIES.has(item.priority) ||
+      !GOAL_TASK_SOURCES.has(item.source) ||
+      !Number.isInteger(item.addedInVersion) ||
+      item.addedInVersion < 1 ||
+      item.addedInVersion > value.revision ||
+      !GOAL_TASK_STATUSES.has(item.status) ||
+      !Number.isInteger(item.evidenceRevision) ||
+      item.evidenceRevision < -1 ||
+      (item.allowedPaths !== undefined &&
+        (!Array.isArray(item.allowedPaths) ||
+          item.allowedPaths.some(
+            (allowedPath) =>
+              typeof allowedPath !== "string" || !allowedPath.trim(),
+          ))) ||
+      (item.promptArtifact !== undefined &&
+        (typeof item.promptArtifact !== "string" ||
+          !item.promptArtifact.trim())) ||
+      (item.promptDigest !== undefined &&
+        (typeof item.promptDigest !== "string" ||
+          !/^[0-9a-f]{64}$/.test(item.promptDigest))) ||
+      Boolean(item.promptArtifact) !== Boolean(item.promptDigest)
+    )
+      throw new Error(`Invalid goal checklist item at ${path}.`);
+    ids.add(item.id);
+  }
+  if (value.lanes !== undefined && !Array.isArray(value.lanes))
+    throw new Error(`Invalid goal checklist lanes at ${path}.`);
+  for (const lane of value.lanes ?? []) {
+    const authority = lane?.authority as string | undefined;
+    if (
+      !lane ||
+      typeof lane !== "object" ||
+      typeof lane.taskId !== "string" ||
+      !lane.taskId ||
+      typeof lane.nativeRunId !== "string" ||
+      !lane.nativeRunId ||
+      typeof lane.agent !== "string" ||
+      !lane.agent ||
+      !["read-only", "writer", "write"].includes(authority ?? "") ||
+      ![
+        "pending",
+        "running",
+        "attention",
+        "failed",
+        "retry-planned",
+        "accepted",
+        "terminal",
+      ].includes(lane.state) ||
+      !Number.isInteger(lane.attempt) ||
+      lane.attempt < 0 ||
+      !Number.isInteger(lane.retryCap) ||
+      lane.retryCap < 0 ||
+      (lane.recoveryHistory !== undefined &&
+        (!Array.isArray(lane.recoveryHistory) ||
+          lane.recoveryHistory.some(
+            (item) => !["steer", "resume", "relaunch"].includes(item),
+          ))) ||
+      (lane.eventKeys !== undefined &&
+        (!Array.isArray(lane.eventKeys) ||
+          lane.eventKeys.some(
+            (item) => typeof item !== "string" || !item,
+          ))) ||
+      (lane.recovery !== undefined &&
+        !["steer", "resume", "relaunch"].includes(lane.recovery)) ||
+      (lane.nativeReceiptStatus !== undefined &&
+        !["started", "attention", "complete", "failed"].includes(
+          lane.nativeReceiptStatus,
+        )) ||
+      (lane.acceptedRevision !== undefined &&
+        (!Number.isInteger(lane.acceptedRevision) ||
+          lane.acceptedRevision < 0)) ||
+      (lane.promptArtifact !== undefined &&
+        (typeof lane.promptArtifact !== "string" ||
+          !lane.promptArtifact.trim())) ||
+      (lane.promptDigest !== undefined &&
+        (typeof lane.promptDigest !== "string" ||
+          !/^[0-9a-f]{64}$/.test(lane.promptDigest))) ||
+      Boolean(lane.promptArtifact) !== Boolean(lane.promptDigest) ||
+      [
+        lane.leaseId,
+        lane.worktree,
+        lane.branch,
+        lane.model,
+        lane.failureClass,
+        lane.handoffArtifact,
+        lane.nativeReceiptEventKey,
+      ].some((item) => item !== undefined && typeof item !== "string") ||
+      (lane.thinking !== undefined &&
+        !["low", "medium", "high"].includes(lane.thinking))
+    )
+      throw new Error(`Invalid goal checklist lane at ${path}.`);
+  }
+  return {
+    ...value,
+    items: value.items.map((item) => ({
+      ...item,
+      allowedPaths: Array.isArray(item.allowedPaths)
+        ? [...item.allowedPaths]
+        : [],
+    })),
+    lanes: Array.isArray(value.lanes)
+      ? value.lanes.map((lane) => ({
+          ...lane,
+          // Early Conductor builds persisted `write`; keep those sessions
+          // live while canonicalizing every subsequent checklist write.
+          authority:
+            (lane.authority as string) === "write"
+              ? "writer"
+              : lane.authority,
+          recoveryHistory: Array.isArray(lane.recoveryHistory)
+            ? lane.recoveryHistory
+            : [],
+          eventKeys: Array.isArray(lane.eventKeys) ? lane.eventKeys : [],
+        }))
+      : [],
+  };
+}
+
+async function readGoalChecklistRaw(
+  cwd: string,
+  currentSession: string,
+): Promise<GoalChecklist> {
+  const path = goalChecklistPath(cwd, currentSession);
+  if (!existsSync(path))
+    return { schemaVersion: 1, revision: 0, items: [], lanes: [] };
+  return parseGoalChecklistDocument(path, await readFile(path, "utf8"));
+}
+
+async function readRegularText(
+  path: string,
+  allowMissing = false,
+  maxBytes = MAX_GOAL_TRANSACTION_BYTES,
+): Promise<string | undefined> {
+  try {
+    return readStableRegularFile(path, maxBytes).toString("utf8");
+  } catch (error) {
+    if (
+      allowMissing &&
+      (error as NodeJS.ErrnoException).code === "ENOENT"
+    )
+      return;
+    throw error;
+  }
+}
+
+function transactionIdentityMatches(
+  fields: Record<string, string>,
+  identity: GoalTaskStateTransaction["identity"],
+): boolean {
+  return (
+    fields.conversation_id === identity.conversationId &&
+    fields.original_request_sha256 === identity.originalRequestSha256 &&
+    fields.started_at === identity.startedAt
+  );
+}
+
+function parseGoalTaskStateTransaction(
+  path: string,
+  text: string,
+): GoalTaskStateTransaction {
+  let journal: GoalTaskStateTransaction;
+  try {
+    journal = JSON.parse(text) as GoalTaskStateTransaction;
+  } catch (error) {
+    throw new Error(`Invalid transaction JSON at ${path}: ${String(error)}`);
+  }
+  const digest = /^[0-9a-f]{64}$/;
+  if (
+    journal?.schemaVersion !== 1 ||
+    journal.kind !== "append-goal-tasks-and-update-state" ||
+    !/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(journal.transactionId) ||
+    !Number.isFinite(Date.parse(journal.createdAt)) ||
+    typeof journal.identity?.conversationId !== "string" ||
+    !journal.identity.conversationId ||
+    typeof journal.identity.originalRequestSha256 !== "string" ||
+    !digest.test(journal.identity.originalRequestSha256) ||
+    typeof journal.identity.startedAt !== "string" ||
+    !Number.isFinite(Date.parse(journal.identity.startedAt)) ||
+    !Number.isInteger(journal.expected?.stateRevision) ||
+    journal.expected.stateRevision < 0 ||
+    !digest.test(journal.expected?.stateDigest ?? "") ||
+    !Number.isInteger(journal.expected?.checklistRevision) ||
+    journal.expected.checklistRevision < 0 ||
+    !(
+      journal.expected?.checklistDigest === null ||
+      digest.test(journal.expected?.checklistDigest ?? "")
+    ) ||
+    !Number.isInteger(journal.next?.stateRevision) ||
+    journal.next.stateRevision < 1 ||
+    !digest.test(journal.next?.stateDigest ?? "") ||
+    typeof journal.next?.stateText !== "string" ||
+    !Number.isInteger(journal.next?.checklistRevision) ||
+    journal.next.checklistRevision < 1 ||
+    !digest.test(journal.next?.checklistDigest ?? "") ||
+    typeof journal.next?.checklistText !== "string" ||
+    Buffer.byteLength(journal.next.stateText, "utf8") >
+      MAX_GOAL_STATE_BYTES ||
+    Buffer.byteLength(journal.next.checklistText, "utf8") >
+      MAX_GOAL_CHECKLIST_BYTES ||
+    journal.next.stateRevision !== journal.expected.stateRevision + 1 ||
+    journal.next.checklistRevision !==
+      journal.expected.checklistRevision + 1 ||
+    sha256(journal.next.stateText) !== journal.next.stateDigest ||
+    sha256(journal.next.checklistText) !== journal.next.checklistDigest
+  )
+    throw new Error(`Invalid goal task/state transaction at ${path}.`);
+  const nextState = parseGoalSnapshotDocument(
+    "transaction state",
+    journal.next.stateText,
+  );
+  const nextChecklist = parseGoalChecklistDocument(
+    "transaction checklist",
+    journal.next.checklistText,
+  );
+  if (
+    nextState.revision !== journal.next.stateRevision ||
+    nextChecklist.revision !== journal.next.checklistRevision ||
+    Number(nextState.fields.checklist_revision) !== nextChecklist.revision ||
+    !transactionIdentityMatches(nextState.fields, journal.identity)
+  )
+    throw new Error(`Goal task/state transaction invariants failed at ${path}.`);
+  return journal;
+}
+
+async function recoverGoalTaskStateTransactionLocked(
+  cwd: string,
+  currentSession: string,
+): Promise<void> {
+  const transactionPath = goalTaskStateTransactionPath(cwd, currentSession);
+  if (!existsSync(transactionPath)) return;
+  try {
+    const transactionText = await readRegularText(
+      transactionPath,
+      false,
+      MAX_GOAL_TRANSACTION_BYTES,
+    );
+    const transaction = parseGoalTaskStateTransaction(
+      transactionPath,
+      transactionText!,
+    );
+    if (transaction.identity.conversationId !== currentSession)
+      throw new Error("transaction belongs to another Pi session");
+    const statePath = goalStatePath(cwd, currentSession);
+    const checklistPath = goalChecklistPath(cwd, currentSession);
+    const currentStateText = await readRegularText(
+      statePath,
+      false,
+      MAX_GOAL_STATE_BYTES,
+    );
+    const currentChecklistText = await readRegularText(
+      checklistPath,
+      true,
+      MAX_GOAL_CHECKLIST_BYTES,
+    );
+    const currentStateDigest = sha256(currentStateText!);
+    const currentChecklistDigest =
+      currentChecklistText === undefined ? null : sha256(currentChecklistText);
+    const currentState = parseGoalSnapshotDocument(statePath, currentStateText!);
+    const currentChecklist =
+      currentChecklistText === undefined
+        ? { schemaVersion: 1 as const, revision: 0, items: [], lanes: [] }
+        : parseGoalChecklistDocument(checklistPath, currentChecklistText);
+    const stateAtExpected =
+      currentStateDigest === transaction.expected.stateDigest &&
+      currentState.revision === transaction.expected.stateRevision;
+    const stateAtNext =
+      currentStateDigest === transaction.next.stateDigest &&
+      currentState.revision === transaction.next.stateRevision;
+    const checklistAtExpected =
+      currentChecklistDigest === transaction.expected.checklistDigest &&
+      currentChecklist.revision === transaction.expected.checklistRevision;
+    const checklistAtNext =
+      currentChecklistDigest === transaction.next.checklistDigest &&
+      currentChecklist.revision === transaction.next.checklistRevision;
+    if (
+      !transactionIdentityMatches(currentState.fields, transaction.identity) ||
+      !(
+        (stateAtExpected && checklistAtExpected) ||
+        (stateAtExpected && checklistAtNext) ||
+        (stateAtNext && checklistAtNext)
+      )
+    )
+      throw new Error(
+        "transaction targets are not an exact recoverable digest/revision pair",
+      );
+    if (!checklistAtNext)
+      await atomicWrite(checklistPath, transaction.next.checklistText);
+    if (!stateAtNext)
+      await atomicWrite(statePath, transaction.next.stateText);
+    if (
+      sha256(
+        (await readRegularText(
+          checklistPath,
+          false,
+          MAX_GOAL_CHECKLIST_BYTES,
+        ))!,
+      ) !==
+        transaction.next.checklistDigest ||
+      sha256(
+        (await readRegularText(
+          statePath,
+          false,
+          MAX_GOAL_STATE_BYTES,
+        ))!,
+      ) !== transaction.next.stateDigest
+    )
+      throw new Error("forward recovery did not publish the intended bytes");
+    await rm(transactionPath, { force: true });
+  } catch (error) {
+    throw new Error(`Goal transaction recovery blocked: ${String(error)}`);
   }
 }
 
@@ -284,20 +796,21 @@ export async function createOrReadGoal(
         "workspace_root",
         options.workspaceRoot,
       );
-      // A terminal goal may be replaced in the same session. Reset its
-      // execution projections before publishing the new state so stale tasks,
-      // lanes, or accepted directives cannot leak into the next goal.
-      if (resetProjections) {
-        await atomicWrite(
-          goalChecklistPath(cwd, currentSession),
-          `${JSON.stringify({ schemaVersion: 1, revision: 0, items: [], lanes: [] }, null, 2)}\n`,
-        );
-        await atomicWrite(
-          goalInboxPath(cwd, currentSession),
-          `${JSON.stringify({ schemaVersion: 1, revision: 0, items: [] }, null, 2)}\n`,
-        );
-      }
-      await atomicWrite(path, document);
+    requireBoundedGoalText(document, MAX_GOAL_STATE_BYTES, "Goal state");
+    // A terminal goal may be replaced in the same session. Reset its
+    // execution projections before publishing the new state so stale tasks,
+    // lanes, or accepted directives cannot leak into the next goal.
+    if (resetProjections) {
+      await atomicWrite(
+        goalChecklistPath(cwd, currentSession),
+        `${JSON.stringify({ schemaVersion: 1, revision: 0, items: [], lanes: [] }, null, 2)}\n`,
+      );
+      await atomicWrite(
+        goalInboxPath(cwd, currentSession),
+        `${JSON.stringify({ schemaVersion: 1, revision: 0, items: [] }, null, 2)}\n`,
+      );
+    }
+    await atomicWrite(path, document);
     return {
       snapshot: await readGoalSnapshot(cwd, currentSession),
       created: true,
@@ -323,20 +836,19 @@ export async function readGoalSnapshot(
   cwd: string,
   currentSession: string,
 ): Promise<GoalSnapshot> {
-  const path = goalStatePath(cwd, currentSession);
-  const text = await readFile(path, "utf8");
-  const fields = parseGoalFrontmatter(text);
-  const originalRequest = extractGoalSection(text, "Original request");
-  if (!originalRequest) throw new Error("Goal state has no Original request.");
-  return {
-    path,
-    text,
-    fields,
-    revision: numericField(fields, "revision"),
-    status: (fields.status ?? "blocked") as GoalStatus,
-    phase: (fields.phase ?? "intake") as GoalPhase,
-    originalRequest,
-  };
+  if (activeGoalLockLease(cwd, currentSession))
+    return readGoalSnapshotRaw(cwd, currentSession);
+  const transactionPath = goalTaskStateTransactionPath(cwd, currentSession);
+  if (existsSync(transactionPath))
+    return withGoalLock(cwd, currentSession, () =>
+      readGoalSnapshotRaw(cwd, currentSession),
+    );
+  const snapshot = await readGoalSnapshotRaw(cwd, currentSession);
+  return existsSync(transactionPath)
+    ? withGoalLock(cwd, currentSession, () =>
+        readGoalSnapshotRaw(cwd, currentSession),
+      )
+    : snapshot;
 }
 
 function replaceGoalSection(
@@ -391,6 +903,7 @@ export async function completeGoalContract(
       next = replaceGoalField(next, key, value);
     next = replaceGoalField(next, "revision", snapshot.revision + 1);
     next = replaceGoalField(next, "updated_at", new Date().toISOString());
+    requireBoundedGoalText(next, MAX_GOAL_STATE_BYTES, "Goal state");
     await atomicWrite(snapshot.path, next);
     return readGoalSnapshot(cwd, currentSession);
   });
@@ -422,6 +935,7 @@ export async function updateGoalFields(
       );
     next = replaceGoalField(next, "revision", snapshot.revision + 1);
     next = replaceGoalField(next, "updated_at", new Date().toISOString());
+    requireBoundedGoalText(next, MAX_GOAL_STATE_BYTES, "Goal state");
     await atomicWrite(snapshot.path, next, fence, beforeCommit);
     return readGoalSnapshot(cwd, currentSession);
   });
@@ -591,6 +1105,7 @@ export async function achieveGoalAtomically(
       next = replaceGoalField(next, key, value);
     next = replaceGoalField(next, "revision", snapshot.revision + 1);
     next = replaceGoalField(next, "updated_at", new Date().toISOString());
+    requireBoundedGoalText(next, MAX_GOAL_STATE_BYTES, "Goal state");
     await atomicWrite(snapshot.path, next, undefined, options.beforeCommit);
     return readGoalSnapshot(cwd, currentSession);
   });
@@ -600,32 +1115,19 @@ export async function readGoalChecklist(
   cwd: string,
   currentSession: string,
 ): Promise<GoalChecklist> {
-  const path = goalChecklistPath(cwd, currentSession);
-  if (!existsSync(path))
-    return { schemaVersion: 1, revision: 0, items: [], lanes: [] };
-  let value: GoalChecklist;
-  try {
-    value = JSON.parse(await readFile(path, "utf8")) as GoalChecklist;
-  } catch (error) {
-    throw new Error(`Invalid goal checklist JSON at ${path}: ${String(error)}`);
-  }
-  if (value.schemaVersion !== 1 || !Array.isArray(value.items))
-    throw new Error(`Invalid goal checklist at ${path}.`);
-  return {
-    ...value,
-    items: value.items.map((item) => ({
-      ...item,
-      allowedPaths: Array.isArray(item.allowedPaths) ? item.allowedPaths : [],
-    })),
-    lanes: Array.isArray(value.lanes)
-      ? value.lanes.map((lane) => ({
-          ...lane,
-          recoveryHistory: Array.isArray(lane.recoveryHistory)
-            ? lane.recoveryHistory
-            : [],
-        }))
-      : [],
-  };
+  if (activeGoalLockLease(cwd, currentSession))
+    return readGoalChecklistRaw(cwd, currentSession);
+  const transactionPath = goalTaskStateTransactionPath(cwd, currentSession);
+  if (existsSync(transactionPath))
+    return withGoalLock(cwd, currentSession, () =>
+      readGoalChecklistRaw(cwd, currentSession),
+    );
+  const checklist = await readGoalChecklistRaw(cwd, currentSession);
+  return existsSync(transactionPath)
+    ? withGoalLock(cwd, currentSession, () =>
+        readGoalChecklistRaw(cwd, currentSession),
+      )
+    : checklist;
 }
 
 export async function updateGoalChecklist(
@@ -657,9 +1159,15 @@ export async function updateGoalChecklist(
       throw new Error(
         "Goal checklist update must increment revision exactly once.",
       );
+    const nextText = `${JSON.stringify(next, null, 2)}\n`;
+    requireBoundedGoalText(
+      nextText,
+      MAX_GOAL_CHECKLIST_BYTES,
+      "Goal checklist",
+    );
     await atomicWrite(
       goalChecklistPath(cwd, currentSession),
-      `${JSON.stringify(next, null, 2)}\n`,
+      nextText,
       fence,
       options.beforeCommit,
     );
@@ -667,57 +1175,239 @@ export async function updateGoalChecklist(
   });
 }
 
+function appendTasksToChecklist(
+  current: GoalChecklist,
+  tasks: readonly GoalTaskInput[],
+): GoalChecklist {
+  const known = new Map(current.items.map((item) => [item.id, item]));
+  const nextRevision = current.revision + 1;
+  for (const task of tasks) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(task.id))
+      throw new Error(`Invalid goal task id: ${task.id}.`);
+    if (!task.text.trim())
+      throw new Error(`Goal task ${task.id} requires non-empty text.`);
+    if (task.allowedPaths.length === 0)
+      throw new Error(`Goal task ${task.id} requires at least one allowed path.`);
+    if (new Set(task.allowedPaths).size !== task.allowedPaths.length)
+      throw new Error(`Goal task ${task.id} has duplicate allowed paths.`);
+    if (
+      (task.promptArtifact && !task.promptDigest) ||
+      (!task.promptArtifact && task.promptDigest)
+    )
+      throw new Error(`Task ${task.id} has an incomplete prompt receipt.`);
+    if (task.promptDigest && !/^[0-9a-f]{64}$/.test(task.promptDigest))
+      throw new Error(`Task ${task.id} has an invalid prompt digest.`);
+    const previous = known.get(task.id);
+    if (previous) {
+      if (
+        previous.text !== task.text ||
+        previous.priority !== task.priority ||
+        previous.source !== task.source ||
+        JSON.stringify(previous.allowedPaths) !==
+          JSON.stringify(task.allowedPaths) ||
+        previous.promptArtifact !== task.promptArtifact ||
+        previous.promptDigest !== task.promptDigest
+      )
+        throw new Error(`Goal task ${task.id} is immutable once accepted.`);
+      continue;
+    }
+    known.set(task.id, {
+      ...task,
+      addedInVersion: nextRevision,
+      status: "UNKNOWN",
+      evidenceRevision: -1,
+      allowedPaths: [...task.allowedPaths],
+    });
+  }
+  return {
+    schemaVersion: 1,
+    revision: nextRevision,
+    items: [...known.values()],
+    lanes: current.lanes,
+  };
+}
+
 export async function appendGoalTasks(
   cwd: string,
   expectedRevision: number,
-  tasks: Array<
-    Pick<GoalTask, "id" | "text" | "priority" | "source" | "allowedPaths">
-  >,
+  tasks: GoalTaskInput[],
   currentSession: string,
   options: {
     mutationAllowed?: () => boolean;
     beforeCommit?: () => Promise<void> | void;
   } = {},
 ): Promise<GoalChecklist> {
-  return updateGoalChecklist(cwd, expectedRevision, (current) => {
-    const known = new Map(current.items.map((item) => [item.id, item]));
-    const nextRevision = current.revision + 1;
-    for (const task of tasks) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(task.id))
-        throw new Error(`Invalid goal task id: ${task.id}.`);
-      if (task.allowedPaths.length === 0)
-        throw new Error(`Goal task ${task.id} requires at least one allowed path.`);
-      if (new Set(task.allowedPaths).size !== task.allowedPaths.length)
-        throw new Error(`Goal task ${task.id} has duplicate allowed paths.`);
-      const previous = known.get(task.id);
-      if (previous) {
-        if (
-          previous.text !== task.text ||
-          previous.priority !== task.priority ||
-          previous.source !== task.source
-        )
-          throw new Error(`Goal task ${task.id} is immutable once accepted.`);
-        continue;
-      }
-      known.set(task.id, {
-        ...task,
-        addedInVersion: nextRevision,
-        status: "UNKNOWN",
-        evidenceRevision: -1,
-        allowedPaths: task.allowedPaths,
-      });
-    }
-    return {
+  return updateGoalChecklist(
+    cwd,
+    expectedRevision,
+    (current) => appendTasksToChecklist(current, tasks),
+    currentSession,
+    options,
+  );
+}
+
+export async function appendGoalTasksAndUpdateState(
+  cwd: string,
+  expectedGoalRevision: number,
+  expectedChecklistRevision: number,
+  tasks: GoalTaskInput[],
+  statePatch: Record<string, string | number | boolean>,
+  currentSession: string,
+  options: {
+    mutationAllowed?: () => boolean;
+    allowBlockedRepair?: boolean;
+    fault?: (
+      stage: "after-journal" | "after-checklist" | "after-state",
+    ) => Promise<void> | void;
+  } = {},
+): Promise<{ snapshot: GoalSnapshot; checklist: GoalChecklist }> {
+  return withGoalLock(cwd, currentSession, async () => {
+    const fence = activeMutationFence(options.mutationAllowed);
+    if (fence && !fence())
+      throw new Error("Goal mutation fenced by a retired live session.");
+    const snapshot = await readGoalSnapshot(cwd, currentSession);
+    if (snapshot.revision !== expectedGoalRevision)
+      throw new Error(
+        `Stale goal revision: expected ${expectedGoalRevision}, current ${snapshot.revision}.`,
+      );
+    if (
+      snapshot.status !== "active" &&
+      !(
+        options.allowBlockedRepair &&
+        snapshot.status === "blocked" &&
+        ["review", "double-check"].includes(snapshot.phase)
+      )
+    )
+      throw new Error(`Cannot add tasks to a ${snapshot.status} goal.`);
+    const checklistPath = goalChecklistPath(cwd, currentSession);
+    const currentChecklistText = await readRegularText(
+      checklistPath,
+      true,
+      MAX_GOAL_CHECKLIST_BYTES,
+    );
+    const current =
+      currentChecklistText === undefined
+        ? { schemaVersion: 1 as const, revision: 0, items: [], lanes: [] }
+        : parseGoalChecklistDocument(checklistPath, currentChecklistText);
+    if (current.revision !== expectedChecklistRevision)
+      throw new Error(
+        `Stale checklist revision: expected ${expectedChecklistRevision}, current ${current.revision}.`,
+      );
+    const checklist = appendTasksToChecklist(current, tasks);
+    let nextState = snapshot.text;
+    for (const [key, value] of Object.entries({
+      ...statePatch,
+      checklist_revision: checklist.revision,
+    }))
+      nextState = replaceGoalField(
+        nextState,
+        key,
+        typeof value === "boolean" ? String(value) : value,
+      );
+    nextState = replaceGoalField(
+      nextState,
+      "revision",
+      snapshot.revision + 1,
+    );
+    nextState = replaceGoalField(
+      nextState,
+      "updated_at",
+      new Date().toISOString(),
+    );
+    const checklistText = `${JSON.stringify(checklist, null, 2)}\n`;
+    const transaction: GoalTaskStateTransaction = {
       schemaVersion: 1,
-      revision: nextRevision,
-      items: [...known.values()],
-      lanes: current.lanes,
+      kind: "append-goal-tasks-and-update-state",
+      transactionId: randomUUID(),
+      createdAt: new Date().toISOString(),
+      identity: {
+        conversationId: snapshot.fields.conversation_id ?? "",
+        originalRequestSha256:
+          snapshot.fields.original_request_sha256 ?? "",
+        startedAt: snapshot.fields.started_at ?? "",
+      },
+      expected: {
+        stateRevision: snapshot.revision,
+        stateDigest: sha256(snapshot.text),
+        checklistRevision: current.revision,
+        checklistDigest:
+          currentChecklistText === undefined
+            ? null
+            : sha256(currentChecklistText),
+      },
+      next: {
+        stateRevision: snapshot.revision + 1,
+        stateDigest: sha256(nextState),
+        stateText: nextState,
+        checklistRevision: checklist.revision,
+        checklistDigest: sha256(checklistText),
+        checklistText,
+      },
     };
-  }, currentSession, options);
+    const transactionPath = goalTaskStateTransactionPath(cwd, currentSession);
+    const transactionText = `${JSON.stringify(transaction, null, 2)}\n`;
+    parseGoalTaskStateTransaction(transactionPath, transactionText);
+    if (Buffer.byteLength(transactionText, "utf8") > MAX_GOAL_TRANSACTION_BYTES)
+      throw new Error("Goal task/state transaction exceeds its durability limit.");
+    await atomicWrite(
+      transactionPath,
+      transactionText,
+      fence,
+    );
+    await options.fault?.("after-journal");
+    await atomicWrite(checklistPath, checklistText, fence);
+    await options.fault?.("after-checklist");
+    await atomicWrite(snapshot.path, nextState, fence);
+    await options.fault?.("after-state");
+    if (
+      sha256(
+        (await readRegularText(
+          checklistPath,
+          false,
+          MAX_GOAL_CHECKLIST_BYTES,
+        ))!,
+      ) !==
+        transaction.next.checklistDigest ||
+      sha256(
+        (await readRegularText(
+          snapshot.path,
+          false,
+          MAX_GOAL_STATE_BYTES,
+        ))!,
+      ) !==
+        transaction.next.stateDigest
+    )
+      throw new Error("Goal task/state transaction verification failed.");
+    await rm(transactionPath, { force: true });
+    return {
+      snapshot: await readGoalSnapshot(cwd, currentSession),
+      checklist,
+    };
+  });
 }
 
 export async function artifactDigest(path: string): Promise<string> {
-  return sha256(await readFile(path));
+  return readFromStableRegularFile(path, (descriptor, size) => {
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    let offset = 0;
+    while (offset < size) {
+      const count = readSync(
+        descriptor,
+        buffer,
+        0,
+        Math.min(buffer.length, size - offset),
+        offset,
+      );
+      if (count === 0)
+        throw new Error("Artifact changed while it was being verified.");
+      hash.update(buffer.subarray(0, count));
+      offset += count;
+    }
+    if (readSync(descriptor, buffer, 0, 1, size) !== 0)
+      throw new Error("Artifact changed while it was being verified.");
+    return hash.digest("hex");
+  });
 }
 
 export function contentAddressedArtifact(path: string, digest: string): boolean {
@@ -746,10 +1436,10 @@ function readExactly(descriptor: number, length: number): Buffer {
   return bytes;
 }
 
-function readFromStableRegularFile(
+function readFromStableRegularFile<T>(
   path: string,
-  reader: (descriptor: number, size: number) => Buffer,
-): Buffer {
+  reader: (descriptor: number, size: number) => T,
+): T {
   const requested = resolve(path);
   const requestedStat = lstatSync(requested);
   if (requestedStat.isSymbolicLink() || !requestedStat.isFile())
@@ -774,6 +1464,11 @@ function readFromStableRegularFile(
       currentPathStat.isSymbolicLink() ||
       !currentPathStat.isFile() ||
       realpathSync(canonical) !== canonical ||
+      requestedStat.dev !== before.dev ||
+      requestedStat.ino !== before.ino ||
+      requestedStat.size !== before.size ||
+      requestedStat.mtimeMs !== before.mtimeMs ||
+      requestedStat.ctimeMs !== before.ctimeMs ||
       before.dev !== after.dev ||
       before.ino !== after.ino ||
       before.size !== after.size ||

@@ -223,6 +223,26 @@ test("prompt artifacts are content addressed", async () => {
   }
 });
 
+test("stable artifact digests support large runtime-materialized evidence", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "goal-large-artifact-digest-"));
+  try {
+    await writeNewGoal(cwd, "Verify a large runtime artifact", GOAL_SESSION);
+    const content = "x".repeat(64 * 1024 * 1024 + 1);
+    const materialized = await materializeGoalArtifact(
+      cwd,
+      GOAL_SESSION,
+      "large-proof",
+      { content },
+    );
+    assert.equal(
+      await artifactDigest(join(cwd, materialized.artifact)),
+      materialized.digest,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("existing goal artifact bytes must match their content address", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "goal-artifact-integrity-"));
   try {

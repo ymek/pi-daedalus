@@ -45,6 +45,12 @@ Non-goals:
 - REQ-013: Every goal creation entry point publishes the same authenticated durable workspace binding, and later goal/Conductor calls restore it when their live cache is absent.
 - REQ-014: Evidence produced by a completed PI subagent owned by the current parent session and repository is copied directly into the goal's content-addressed artifact store; arbitrary external, foreign-session, and symlinked sources remain rejected.
 - REQ-015: `research_ready` treats a supplied report artifact as research evidence without requiring callers to know an internal kind literal.
+- REQ-016: Adding an actionable MUST task during validation or final review atomically publishes the checklist and rollback-to-execute state, with forward recovery after interruption.
+- REQ-017: Repairable review findings use a nonterminal `repair_required` transition; `blocked` remains reserved for a concrete external unlock.
+- REQ-018: Prompt-receipted workflow proof binds the immutable bytes of the actual static child task, workflow key, reviewer, session, goal, workspace, and structured host completion; a failure remains sticky and text/custom/lane forgeries, mutated dispatch data, or extra children cannot satisfy review.
+- REQ-019: Existing structured workflow completions receive one startup migration boundary and remain usable without rerunning completed work.
+- REQ-020: Accepted targeted Node and npm validation commands execute from the authenticated goal workspace when the ambient Pi cwd differs.
+- REQ-021: A native non-workflow review receipt is accepted only when the session-owned checklist contains exactly one matching durable completed or post-terminal accepted lane with the same run, host event key, complete status, and reviewer; transcript-only, ambiguous, or mismatched receipt claims fail closed.
 
 ## 5. Acceptance Criteria
 
@@ -58,6 +64,12 @@ Non-goals:
 - Given Conductor starts a goal from ambient home, when a later tool context resolves from another cwd or after cache loss, then `goal_gate` and Conductor resolve the original authenticated repository and agree on active status.
 - Given a completed current-session PI subagent writes its required report under the PI subagent output root, when `research_ready` receives that artifact and run identity, then the runtime authenticates provenance and imports immutable bytes without a manual workspace copy.
 - Given another session's run, an arbitrary outside file, or a symlink escape, when it is supplied as goal evidence, then ingestion rejects it without changing goal state.
+- Given review is active, when a new MUST repair task is accepted, then state and checklist either both advance to execution or recover forward as that same transaction after interruption.
+- Given a repairable P1 evidence finding, when `repair_required` and a targeted repair are recorded, then the original directive, task history, review history, and unrelated proof remain intact through re-review.
+- Given a fresh prompt-receipted reviewer workflow, when its structured child completes successfully, then `review_passed` accepts it; an unrelated task string, failed/stale completion, unreceipted launch, text notice, or lane event does not.
+- Given a completed pre-receipt reviewer was already launched before startup migration, when its completion is observed before or after that boundary, then it remains eligible without relaunch.
+- Given Pi's ambient cwd differs from the goal binding, when a declared targeted test is approved, then the command executes from the bound workspace and malformed, external, or symlinked npm prefixes remain blocked.
+- Given a custom transcript entry claims a completed native reviewer but no matching durable lane exists, or duplicate lanes claim the same run, when final review is submitted, then the claim is rejected without advancing the goal; one matching host-produced completed/accepted lane remains usable after reload and in concurrent sessions.
 
 ## 6. Risks And Mitigations
 
